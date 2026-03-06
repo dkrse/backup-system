@@ -1,0 +1,304 @@
+{% extends "base.html" %}
+
+{% block title %}Notifications - Backup System{% endblock %}
+{% block nav_notifications %}active{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pb-2 mb-3 border-bottom">
+    <h1 class="h2"><i class="bi bi-bell"></i> Notification Management</h1>
+    <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addNotificationModal">
+        <i class="bi bi-plus-circle"></i> Add Notification
+    </button>
+</div>
+
+<div class="alert alert-info">
+    <i class="bi bi-info-circle"></i> Notifications are sent automatically when backups complete. You can configure different notification types (Email, Webhook, Slack, Discord).
+</div>
+
+<!-- Notification list -->
+<div class="card">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-list"></i> Active Notifications</h5>
+    </div>
+    <div class="card-body">
+        <div id="notificationsList">
+            <div class="text-center py-4">
+                <div class="spinner-border" role="status">
+                    <span class="visually-hidden">Loading...</span>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal for adding notification -->
+<div class="modal fade" id="addNotificationModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-plus-circle"></i> Add Notification</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <form id="addNotificationForm">
+                    <div class="mb-3">
+                        <label for="notif_name" class="form-label">Name *</label>
+                        <input type="text" class="form-control" id="notif_name" name="name" required>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="notif_type" class="form-label">Notification Type *</label>
+                        <select class="form-select" id="notif_type" name="notification_type" required onchange="toggleNotificationFields()">
+                            <option value="email">Email</option>
+                            <option value="webhook">Webhook</option>
+                            <option value="slack">Slack</option>
+                            <option value="discord">Discord</option>
+                        </select>
+                    </div>
+
+                    <!-- Email settings -->
+                    <div id="emailFields">
+                        <h6 class="border-bottom pb-2">Email Settings</h6>
+                        <div class="row">
+                            <div class="col-md-8">
+                                <div class="mb-3">
+                                    <label for="smtp_host" class="form-label">SMTP Server</label>
+                                    <input type="text" class="form-control" id="smtp_host" name="smtp_host" placeholder="smtp.gmail.com">
+                                </div>
+                            </div>
+                            <div class="col-md-4">
+                                <div class="mb-3">
+                                    <label for="smtp_port" class="form-label">Port</label>
+                                    <input type="number" class="form-control" id="smtp_port" name="smtp_port" value="587">
+                                </div>
+                            </div>
+                        </div>
+                        <div class="row">
+                            <div class="col-md-6">
+                                <div class="mb-3">
+                                    <label for="smtp_username" class="form-label">SMTP Username</label>
+                                    <input type="text" class="form-control" id="smtp_username" name="smtp_username">
+                                </div>
+                            </div>
+                            <div class="col-md-6">
+                                <div class="mb-3">
+                                    <label for="smtp_password" class="form-label">SMTP Password</label>
+                                    <input type="password" class="form-control" id="smtp_password" name="smtp_password">
+                                </div>
+                            </div>
+                        </div>
+                        <div class="row">
+                            <div class="col-md-6">
+                                <div class="mb-3">
+                                    <label for="email_from" class="form-label">From</label>
+                                    <input type="email" class="form-control" id="email_from" name="email_from">
+                                </div>
+                            </div>
+                            <div class="col-md-6">
+                                <div class="mb-3">
+                                    <label for="email_to" class="form-label">To</label>
+                                    <input type="text" class="form-control" id="email_to" name="email_to" placeholder="email@example.com, email2@example.com">
+                                    <small class="text-muted">Separate with comma for multiple recipients</small>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="mb-3 form-check">
+                            <input type="checkbox" class="form-check-input" id="smtp_use_tls" name="smtp_use_tls" checked>
+                            <label class="form-check-label" for="smtp_use_tls">Use TLS</label>
+                        </div>
+                    </div>
+
+                    <!-- Webhook settings -->
+                    <div id="webhookFields" style="display:none;">
+                        <h6 class="border-bottom pb-2">Webhook Settings</h6>
+                        <div class="mb-3">
+                            <label for="webhook_url" class="form-label">Webhook URL</label>
+                            <input type="url" class="form-control" id="webhook_url" name="webhook_url" placeholder="https://example.com/webhook">
+                        </div>
+                        <div class="mb-3">
+                            <label for="webhook_method" class="form-label">HTTP Method</label>
+                            <select class="form-select" id="webhook_method" name="webhook_method">
+                                <option value="POST">POST</option>
+                                <option value="GET">GET</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <!-- When to send -->
+                    <h6 class="border-bottom pb-2 mt-3">When to Send Notifications</h6>
+                    <div class="mb-3 form-check">
+                        <input type="checkbox" class="form-check-input" id="notify_on_success" name="notify_on_success">
+                        <label class="form-check-label" for="notify_on_success">On successful backup</label>
+                    </div>
+                    <div class="mb-3 form-check">
+                        <input type="checkbox" class="form-check-input" id="notify_on_error" name="notify_on_error" checked>
+                        <label class="form-check-label" for="notify_on_error">On error</label>
+                    </div>
+
+                    <!-- Filters -->
+                    <h6 class="border-bottom pb-2 mt-3">Filters (optional)</h6>
+                    <div class="mb-3">
+                        <label for="backup_types" class="form-label">Backup Types</label>
+                        <input type="text" class="form-control" id="backup_types" name="backup_types" placeholder="files,database,gitea">
+                        <small class="text-muted">Separate with comma. Empty = all types</small>
+                    </div>
+                    <div class="mb-3">
+                        <label for="backup_names" class="form-label">Backup Names</label>
+                        <input type="text" class="form-control" id="backup_names" name="backup_names" placeholder="mydb,important-files">
+                        <small class="text-muted">Separate with comma. Empty = all backups</small>
+                    </div>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" onclick="createNotification()">Create</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+let notifications = [];
+
+async function loadNotifications() {
+    try {
+        const response = await fetch('/api/notifications');
+        notifications = await response.json();
+        renderNotifications();
+    } catch (error) {
+        console.error('Error loading notifications:', error);
+        document.getElementById('notificationsList').innerHTML = '<div class="alert alert-danger">Error loading notifications</div>';
+    }
+}
+
+function renderNotifications() {
+    const container = document.getElementById('notificationsList');
+
+    if (notifications.length === 0) {
+        container.innerHTML = '<p class="text-muted">No notifications yet. Add your first notification by clicking the button above.</p>';
+        return;
+    }
+
+    const html = notifications.map(n => `
+        <div class="card mb-3">
+            <div class="card-body">
+                <div class="d-flex justify-content-between align-items-start">
+                    <div>
+                        <h5 class="card-title">
+                            <i class="bi bi-${getIcon(n.notification_type)}"></i> ${n.name}
+                            ${n.enabled ? '<span class="badge bg-success ms-2">Active</span>' : '<span class="badge bg-secondary ms-2">Disabled</span>'}
+                        </h5>
+                        <p class="card-text">
+                            <strong>Type:</strong> ${n.notification_type}<br>
+                            ${n.notification_type === 'email' ? `<strong>To:</strong> ${n.email_to || 'N/A'}<br>` : ''}
+                            ${n.notification_type !== 'email' ? `<strong>URL:</strong> ${n.webhook_url || 'N/A'}<br>` : ''}
+                            <strong>Notifications:</strong>
+                            ${n.notify_on_success ? '<span class="badge bg-success">Success</span>' : ''}
+                            ${n.notify_on_error ? '<span class="badge bg-danger">Error</span>' : ''}
+                        </p>
+                    </div>
+                    <div>
+                        <button class="btn btn-sm ${n.enabled ? 'btn-warning' : 'btn-success'}" onclick="toggleNotification(${n.id})">
+                            <i class="bi bi-${n.enabled ? 'pause' : 'play'}"></i> ${n.enabled ? 'Disable' : 'Enable'}
+                        </button>
+                        <button class="btn btn-sm btn-danger" onclick="deleteNotification(${n.id}, '${n.name}')">
+                            <i class="bi bi-trash"></i> Delete
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `).join('');
+
+    container.innerHTML = html;
+}
+
+function getIcon(type) {
+    const icons = {
+        'email': 'envelope',
+        'webhook': 'link-45deg',
+        'slack': 'slack',
+        'discord': 'discord'
+    };
+    return icons[type] || 'bell';
+}
+
+function toggleNotificationFields() {
+    const type = document.getElementById('notif_type').value;
+    document.getElementById('emailFields').style.display = type === 'email' ? 'block' : 'none';
+    document.getElementById('webhookFields').style.display = ['webhook', 'slack', 'discord'].includes(type) ? 'block' : 'none';
+}
+
+async function createNotification() {
+    const form = document.getElementById('addNotificationForm');
+    const formData = new FormData(form);
+
+    try {
+        const response = await fetch('/api/notifications/create', {
+            method: 'POST',
+            body: formData
+        });
+
+        const result = await response.json();
+
+        if (result.success) {
+            alert(result.message);
+            bootstrap.Modal.getInstance(document.getElementById('addNotificationModal')).hide();
+            form.reset();
+            loadNotifications();
+        } else {
+            alert('Error: ' + result.error);
+        }
+    } catch (error) {
+        alert('Error creating notification: ' + error);
+    }
+}
+
+async function toggleNotification(id) {
+    try {
+        const response = await fetch(`/api/notifications/${id}/toggle`, {
+            method: 'POST'
+        });
+
+        const result = await response.json();
+
+        if (result.success) {
+            loadNotifications();
+        } else {
+            alert('Error: ' + result.error);
+        }
+    } catch (error) {
+        alert('Error toggling notification: ' + error);
+    }
+}
+
+async function deleteNotification(id, name) {
+    if (!confirm(`Are you sure you want to delete notification '${name}'?`)) {
+        return;
+    }
+
+    try {
+        const response = await fetch(`/api/notifications/${id}/delete`, {
+            method: 'POST'
+        });
+
+        const result = await response.json();
+
+        if (result.success) {
+            alert(result.message);
+            loadNotifications();
+        } else {
+            alert('Error: ' + result.error);
+        }
+    } catch (error) {
+        alert('Error deleting notification: ' + error);
+    }
+}
+
+// Load notifications on page load
+loadNotifications();
+</script>
+{% endblock %}

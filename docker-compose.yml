@@ -1,0 +1,39 @@
+version: "3.8"
+
+services:
+    backup-system:
+        build: .
+        image: backup-system:latest
+        container_name: backup-system
+
+        # Use host network for Wake-on-LAN and nmap scan of local network
+        network_mode: host
+
+        # Volumes - persistent storage for configuration and logs
+        volumes:
+            - ./config:/app/config
+            - ./logs:/app/logs
+            - ./backups:/app/backups
+            # Mapping local files for backup
+            - /mnt/data:/mnt/data:ro # read-only access to local files
+            - /opt/apps/kamera-manager/uploads:/opt/apps/kamera-manager/uploads:ro
+            - /home:/home:rw # read-write access to home directories
+
+        # Environment variables
+        environment:
+            - TZ=Europe/Bratislava # Time zone
+            - PYTHONUNBUFFERED=1
+
+        # Restart policy
+        restart: unless-stopped
+
+        # Privileges required for ionice and nice
+        privileged: false
+
+        # Healthcheck
+        healthcheck:
+            test: ["CMD", "curl", "-f", "http://localhost:8301/health"]
+            interval: 30s
+            timeout: 10s
+            retries: 3
+            start_period: 10s

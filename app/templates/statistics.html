@@ -1,0 +1,217 @@
+{% extends "base.html" %}
+
+{% block title %}Statistics - Backup System{% endblock %}
+{% block nav_statistics %}active{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pb-2 mb-3 border-bottom">
+    <h1 class="h2">Statistics</h1>
+    <div class="btn-toolbar mb-2 mb-md-0">
+        <div class="input-group me-2">
+            <label class="input-group-text" for="daysSelect">Period:</label>
+            <select class="form-select" id="daysSelect" onchange="loadStatistics()" style="width: auto;">
+                <option value="7" selected>7 days</option>
+                <option value="10">10 days</option>
+                <option value="20">20 days</option>
+                <option value="40">40 days</option>
+                <option value="60">60 days</option>
+            </select>
+        </div>
+        <button type="button" class="btn btn-outline-secondary" onclick="loadStatistics()">
+            <i class="bi bi-arrow-clockwise"></i> Reload
+        </button>
+    </div>
+</div>
+
+<!-- Statistics -->
+<div class="card">
+    <div class="card-header bg-info text-white">
+        <h5 class="mb-0"><i class="bi bi-bar-chart"></i> Statistics (last <span id="statDaysHeader">7</span> days)</h5>
+    </div>
+    <div class="card-body">
+        <div class="row mb-4">
+            <div class="col-md-3">
+                <div class="card border-primary">
+                    <div class="card-body text-center">
+                        <h6 class="text-muted">Total Actions</h6>
+                        <h2 id="statTotalActions" class="text-primary">-</h2>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card border-success">
+                    <div class="card-body text-center">
+                        <h6 class="text-muted">Successful</h6>
+                        <h2 id="statSuccessful" class="text-success">-</h2>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card border-danger">
+                    <div class="card-body text-center">
+                        <h6 class="text-muted">Failed</h6>
+                        <h2 id="statFailed" class="text-danger">-</h2>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card border-warning">
+                    <div class="card-body text-center">
+                        <h6 class="text-muted">Success Rate</h6>
+                        <h2 id="statSuccessRate" class="text-warning">-</h2>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="row">
+            <div class="col-md-8">
+                <h6 class="mb-3"><i class="bi bi-graph-up"></i> Backups by Day</h6>
+                <canvas id="backupsChart" height="80"></canvas>
+            </div>
+            <div class="col-md-4">
+                <h6 class="mb-3"><i class="bi bi-pie-chart"></i> Actions by Type</h6>
+                <canvas id="actionsChart"></canvas>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+let backupsChart = null;
+let actionsChart = null;
+
+async function loadStatistics() {
+    try {
+        const days = document.getElementById('daysSelect').value;
+        const response = await fetch(`/audit/statistics?days=${days}`);
+        const data = await response.json();
+
+        // Update header
+        document.getElementById('statDaysHeader').textContent = days;
+
+        // Update numbers
+        document.getElementById('statTotalActions').textContent = data.total_actions || 0;
+        document.getElementById('statSuccessful').textContent = data.successful_actions || 0;
+        document.getElementById('statFailed').textContent = data.failed_actions || 0;
+        document.getElementById('statSuccessRate').textContent = (data.success_rate || 0) + '%';
+
+        // Backups by day chart
+        const backupsByDay = data.backups_by_day || [];
+        const dates = backupsByDay.map(d => d.date);
+        const successfulCounts = backupsByDay.map(d => d.successful);
+        const failedCounts = backupsByDay.map(d => d.failed);
+
+        // Destroy old chart if exists
+        if (backupsChart) {
+            backupsChart.destroy();
+        }
+
+        const ctxBackups = document.getElementById('backupsChart').getContext('2d');
+        backupsChart = new Chart(ctxBackups, {
+            type: 'bar',
+            data: {
+                labels: dates,
+                datasets: [
+                    {
+                        label: 'Successful',
+                        data: successfulCounts,
+                        backgroundColor: 'rgba(25, 135, 84, 0.7)',
+                        borderColor: 'rgba(25, 135, 84, 1)',
+                        borderWidth: 1
+                    },
+                    {
+                        label: 'Failed',
+                        data: failedCounts,
+                        backgroundColor: 'rgba(220, 53, 69, 0.7)',
+                        borderColor: 'rgba(220, 53, 69, 1)',
+                        borderWidth: 1
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        ticks: {
+                            stepSize: 1
+                        }
+                    }
+                }
+            }
+        });
+
+        // Actions by type chart
+        const actionsByType = data.actions_by_type || {};
+        const actionTypes = Object.keys(actionsByType);
+        const actionCounts = Object.values(actionsByType);
+
+        // Destroy old chart if exists
+        if (actionsChart) {
+            actionsChart.destroy();
+        }
+
+        const ctxActions = document.getElementById('actionsChart').getContext('2d');
+        actionsChart = new Chart(ctxActions, {
+            type: 'doughnut',
+            data: {
+                labels: actionTypes.map(type => {
+                    // Translate action names
+                    const translations = {
+                        'backup_files': 'Files',
+                        'backup_database': 'Database',
+                        'backup_all': 'All',
+                        'server_wake': 'Server Wake',
+                        'database_wake': 'DB Wake'
+                    };
+                    return translations[type] || type;
+                }),
+                datasets: [{
+                    data: actionCounts,
+                    backgroundColor: [
+                        'rgba(13, 110, 253, 0.7)',
+                        'rgba(25, 135, 84, 0.7)',
+                        'rgba(255, 193, 7, 0.7)',
+                        'rgba(220, 53, 69, 0.7)',
+                        'rgba(108, 117, 125, 0.7)'
+                    ],
+                    borderColor: [
+                        'rgba(13, 110, 253, 1)',
+                        'rgba(25, 135, 84, 1)',
+                        'rgba(255, 193, 7, 1)',
+                        'rgba(220, 53, 69, 1)',
+                        'rgba(108, 117, 125, 1)'
+                    ],
+                    borderWidth: 1
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                plugins: {
+                    legend: {
+                        position: 'bottom'
+                    }
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('Error loading statistics:', error);
+        document.getElementById('statTotalActions').textContent = 'Error';
+        document.getElementById('statSuccessful').textContent = 'Error';
+        document.getElementById('statFailed').textContent = 'Error';
+        document.getElementById('statSuccessRate').textContent = 'Error';
+    }
+}
+
+// Load statistics on page load
+document.addEventListener('DOMContentLoaded', () => {
+    loadStatistics();
+});
+</script>
+{% endblock %}

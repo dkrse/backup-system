@@ -1,0 +1,852 @@
+{% extends "base.html" %}
+
+{% block title %}Restore - Backup System{% endblock %}
+{% block nav_restore %}active{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pb-2 mb-3 border-bottom">
+    <h1 class="h2">Backup Restore</h1>
+</div>
+
+<!-- Alert for messages -->
+<div id="alertContainer"></div>
+
+<!-- Progress area -->
+<div id="progressArea" style="display: none;" class="mb-3">
+    <div class="card">
+        <div class="card-body">
+            <h6 class="card-title">
+                <i class="bi bi-hourglass-split"></i>
+                <span id="progressTitle">Restore in progress...</span>
+            </h6>
+            <div class="progress" style="height: 25px;">
+                <div id="progressBar" class="progress-bar progress-bar-striped progress-bar-animated"
+                     role="progressbar" style="width: 0%;" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100">
+                    0%
+                </div>
+            </div>
+            <small id="progressMessage" class="text-muted mt-2 d-block"></small>
+        </div>
+    </div>
+</div>
+
+<!-- Backup Restore -->
+<div class="row">
+    <!-- Files -->
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header bg-primary text-white">
+                <h5 class="mb-0"><i class="bi bi-folder"></i> File Restore</h5>
+            </div>
+            <div class="card-body">
+                {% if config.file_backups %}
+                    {% for fb in config.file_backups %}
+                    <div class="mb-3 p-3 border rounded">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <div>
+                                <strong>{{ fb.name }}</strong>
+                                <br>
+                                <small class="text-muted">
+                                    <i class="bi bi-folder"></i> {{ fb.source_path }}
+                                </small>
+                                <br>
+                                <span class="badge bg-info">{{ fb.backup_mode }}</span>
+                            </div>
+                            <div>
+                                <button class="btn btn-sm btn-primary" onclick="showRestoreFiles('{{ fb.name }}')">
+                                    <i class="bi bi-arrow-counterclockwise"></i> Restore
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Restore container -->
+                        <div id="restoreFiles_{{ fb.name }}" class="mt-2" style="display: none;">
+                            <hr>
+                            <div class="mb-3">
+                                <label class="form-label"><strong>Available versions:</strong></label>
+                                <div id="snapshotsList_{{ fb.name }}">
+                                    <div class="spinner-border spinner-border-sm text-primary" role="status">
+                                        <span class="visually-hidden">Loading...</span>
+                                    </div>
+                                    <small class="text-muted ms-2">Loading snapshots...</small>
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label">Target path:</label>
+                                <div class="d-flex gap-2 align-items-center">
+                                    <span id="targetPath_{{ fb.name }}" class="text-muted" data-original="{{ fb.source_path }} (original location)">{{ fb.source_path }} (original location)</span>
+                                    <button class="btn btn-sm btn-outline-primary" onclick="openChangeTargetPath('files', '{{ fb.name }}', '{{ fb.source_path }}')">
+                                        <i class="bi bi-pencil"></i> Change temporarily
+                                    </button>
+                                </div>
+                                <small class="text-muted">Temporary change is automatically cleared after restore</small>
+                            </div>
+
+                            <button class="btn btn-sm btn-success" onclick="executeRestoreFiles('{{ fb.name }}')">
+                                <i class="bi bi-play-fill"></i> Start Restore
+                            </button>
+                            <button class="btn btn-sm btn-secondary" onclick="hideRestoreFiles('{{ fb.name }}')">
+                                <i class="bi bi-x"></i> Cancel
+                            </button>
+                        </div>
+                    </div>
+                    {% endfor %}
+                {% else %}
+                    <p class="text-muted">No files to restore</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <!-- Databases -->
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header bg-success text-white">
+                <h5 class="mb-0"><i class="bi bi-database"></i> Database Restore</h5>
+            </div>
+            <div class="card-body">
+                {% if config.databases %}
+                    {% for db in config.databases %}
+                    <div class="mb-3 p-3 border rounded">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <div>
+                                <strong>{{ db.name }}</strong>
+                                <br>
+                                <small class="text-muted">{{ db.type }} @ {{ db.ssh_host }}:{{ db.port }}</small>
+                                <br>
+                                <small class="text-muted">DB: {{ db.database_name }}</small>
+                            </div>
+                            <div>
+                                <button class="btn btn-sm btn-success" onclick="showRestoreDatabase('{{ db.name }}')">
+                                    <i class="bi bi-arrow-counterclockwise"></i> Restore
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Restore container -->
+                        <div id="restoreDatabase_{{ db.name }}" class="mt-2" style="display: none;">
+                            <hr>
+                            <div class="alert alert-warning">
+                                <i class="bi bi-exclamation-triangle"></i>
+                                <strong>Warning:</strong> Restore will overwrite the existing database!
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label"><strong>Available backups:</strong></label>
+                                <div id="backupsList_{{ db.name }}">
+                                    <div class="spinner-border spinner-border-sm text-primary" role="status">
+                                        <span class="visually-hidden">Loading...</span>
+                                    </div>
+                                    <small class="text-muted ms-2">Loading backups...</small>
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label">Target database:</label>
+                                <div class="d-flex gap-2 align-items-center">
+                                    <span id="targetPath_{{ db.name }}" class="text-muted" data-original="{{ db.database_name }} (original database)">{{ db.database_name }} (original database)</span>
+                                    <button class="btn btn-sm btn-outline-primary" onclick="openChangeTargetPath('database', '{{ db.name }}', '{{ db.database_name }}')">
+                                        <i class="bi bi-pencil"></i> Change temporarily
+                                    </button>
+                                </div>
+                                <small class="text-muted">Temporary change is automatically cleared after restore</small>
+                            </div>
+
+                            <button class="btn btn-sm btn-success" onclick="executeRestoreDatabase('{{ db.name }}')">
+                                <i class="bi bi-play-fill"></i> Start Restore
+                            </button>
+                            <button class="btn btn-sm btn-secondary" onclick="hideRestoreDatabase('{{ db.name }}')">
+                                <i class="bi bi-x"></i> Cancel
+                            </button>
+                        </div>
+                    </div>
+                    {% endfor %}
+                {% else %}
+                    <p class="text-muted">No databases to restore</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Gitea -->
+<div class="row mt-3">
+    <div class="col-12">
+        <div class="card">
+            <div class="card-header bg-warning text-dark">
+                <h5 class="mb-0"><i class="bi bi-git"></i> Gitea Restore</h5>
+            </div>
+            <div class="card-body">
+                {% if config.giteas %}
+                    {% for gitea in config.giteas %}
+                    <div class="mb-3 p-3 border rounded">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <div>
+                                <strong>{{ gitea.name }}</strong>
+                                <br>
+                                <small class="text-muted">
+                                    <i class="bi bi-server"></i> {{ gitea.ssh_host }}:{{ gitea.ssh_port }}
+                                </small>
+                                <br>
+                                <small class="text-muted">Gitea: {{ gitea.gitea_path }}</small>
+                            </div>
+                            <div>
+                                <button class="btn btn-sm btn-warning" onclick="showRestoreGitea('{{ gitea.name }}')">
+                                    <i class="bi bi-arrow-counterclockwise"></i> Restore
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Restore container -->
+                        <div id="restoreGitea_{{ gitea.name }}" class="mt-2" style="display: none;">
+                            <hr>
+                            <div class="alert alert-danger">
+                                <i class="bi bi-exclamation-triangle-fill"></i>
+                                <strong>Critical warning:</strong> Restore requires manual steps!
+                                <ul class="mb-0 mt-2">
+                                    <li>The system will download and extract the gitea-dump backup to the server</li>
+                                    <li>You must stop the Gitea service before restoring</li>
+                                    <li>After extraction, follow the official documentation</li>
+                                    <li>The backup contains: database, repositories, configuration, data</li>
+                                </ul>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label"><strong>Available backups:</strong></label>
+                                <div id="giteaBackupsList_{{ gitea.name }}">
+                                    <div class="spinner-border spinner-border-sm text-primary" role="status">
+                                        <span class="visually-hidden">Loading...</span>
+                                    </div>
+                                    <small class="text-muted ms-2">Loading backups...</small>
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label">Target path for restore:</label>
+                                <div class="d-flex gap-2 align-items-center">
+                                    <span id="targetPath_{{ gitea.name }}" class="text-muted" data-original="{{ gitea.gitea_path }} (original path)">{{ gitea.gitea_path }} (original path)</span>
+                                    <button class="btn btn-sm btn-outline-primary" onclick="openChangeTargetPath('gitea', '{{ gitea.name }}', '{{ gitea.gitea_path }}')">
+                                        <i class="bi bi-pencil"></i> Change temporarily
+                                    </button>
+                                </div>
+                                <small class="text-muted">Temporary change is automatically cleared after restore</small>
+                            </div>
+
+                            <button class="btn btn-sm btn-warning" onclick="executeRestoreGitea('{{ gitea.name }}')">
+                                <i class="bi bi-play-fill"></i> Prepare Restore
+                            </button>
+                            <button class="btn btn-sm btn-secondary" onclick="hideRestoreGitea('{{ gitea.name }}')">
+                                <i class="bi bi-x"></i> Cancel
+                            </button>
+                        </div>
+                    </div>
+                    {% endfor %}
+                {% else %}
+                    <p class="text-muted">No Gitea instances to restore</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal for changing temporary target path -->
+<div class="modal fade" id="changeTargetPathModal" tabindex="-1" aria-labelledby="changeTargetPathModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="changeTargetPathModalLabel">
+                    <i class="bi bi-pencil"></i> Change Temporary Target Path
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-info">
+                    <i class="bi bi-info-circle"></i>
+                    <strong>Note:</strong> This change is only temporary and applies only to the current browser session.
+                    After refreshing the page, the original path from configuration will be used.
+                </div>
+                <div class="mb-3">
+                    <label for="tempTargetPath" class="form-label">Temporary target path:</label>
+                    <input type="text" class="form-control" id="tempTargetPath" placeholder="Enter new path">
+                    <small class="text-muted">Leave empty to use the original path</small>
+                </div>
+                <div class="mb-2">
+                    <strong>Original path:</strong> <span id="originalPath" class="text-muted"></span>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" onclick="saveTemporaryPath()">
+                    <i class="bi bi-check-lg"></i> Save temporarily
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+// Global variables for selected versions
+let selectedSnapshots = {};
+let selectedBackupFiles = {};
+
+// Variables for path change modal
+let currentChangeType = '';
+let currentChangeName = '';
+let currentChangeOriginalPath = '';
+
+// Function to open modal for path change
+function openChangeTargetPath(type, name, originalPath) {
+    currentChangeType = type;
+    currentChangeName = name;
+    currentChangeOriginalPath = originalPath;
+
+    const modal = new bootstrap.Modal(document.getElementById('changeTargetPathModal'));
+
+    // Set original path
+    document.getElementById('originalPath').textContent = originalPath;
+
+    // Load current temporary path from sessionStorage, if exists
+    const storageKey = `tempPath_${type}_${name}`;
+    const tempPath = sessionStorage.getItem(storageKey);
+    document.getElementById('tempTargetPath').value = tempPath || '';
+
+    modal.show();
+}
+
+// Function to save temporary path
+function saveTemporaryPath() {
+    const tempPath = document.getElementById('tempTargetPath').value.trim();
+    const storageKey = `tempPath_${currentChangeType}_${currentChangeName}`;
+
+    if (tempPath) {
+        // Save to sessionStorage
+        sessionStorage.setItem(storageKey, tempPath);
+
+        // Update display
+        const targetSpan = document.getElementById(`targetPath_${currentChangeName}`);
+        if (targetSpan) {
+            targetSpan.textContent = `${tempPath} (temporary path)`;
+            targetSpan.classList.remove('text-muted');
+            targetSpan.classList.add('text-primary', 'fw-bold');
+        }
+
+        showAlert(`Temporary path set: ${tempPath}`, 'success');
+    } else {
+        // Remove from sessionStorage
+        sessionStorage.removeItem(storageKey);
+
+        // Restore original display from data-original attribute
+        const targetSpan = document.getElementById(`targetPath_${currentChangeName}`);
+        if (targetSpan) {
+            const originalText = targetSpan.getAttribute('data-original');
+            targetSpan.textContent = originalText;
+            targetSpan.classList.remove('text-primary', 'fw-bold');
+            targetSpan.classList.add('text-muted');
+        }
+
+        showAlert('Temporary path removed, original path will be used', 'info');
+    }
+
+    // Close modal
+    const modal = bootstrap.Modal.getInstance(document.getElementById('changeTargetPathModal'));
+    modal.hide();
+}
+
+// Function to get target path (temporary or original)
+function getTargetPath(type, name, originalPath) {
+    const storageKey = `tempPath_${type}_${name}`;
+    const tempPath = sessionStorage.getItem(storageKey);
+    return tempPath || originalPath;
+}
+
+function showAlert(message, type = 'info') {
+    const alertHtml = `
+        <div class="alert alert-${type} alert-dismissible fade show" role="alert">
+            ${message}
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+    `;
+    document.getElementById('alertContainer').innerHTML = alertHtml;
+
+    // Auto dismiss after 5 seconds
+    setTimeout(() => {
+        const alert = document.querySelector('.alert');
+        if (alert) {
+            alert.classList.remove('show');
+            setTimeout(() => alert.remove(), 150);
+        }
+    }, 5000);
+}
+
+async function showRestoreFiles(name) {
+    const container = document.getElementById(`restoreFiles_${name}`);
+    const snapshotsList = document.getElementById(`snapshotsList_${name}`);
+
+    container.style.display = 'block';
+
+    try {
+        const response = await fetch(`/restore/files/${name}/list`);
+        const data = await response.json();
+
+        if (data.success) {
+            if (data.mode === 'incremental') {
+                // Incremental - list of snapshots
+                snapshotsList.innerHTML = `
+                    <select class="form-select form-select-sm" id="snapshot_${name}">
+                        ${data.snapshots.map(s => `<option value="${s}">${s}</option>`).join('')}
+                    </select>
+                    <small class="text-muted">${data.snapshots.length} available snapshots</small>
+                `;
+            } else {
+                // Sync - single version
+                snapshotsList.innerHTML = `
+                    <div class="alert alert-info mb-0">
+                        <i class="bi bi-info-circle"></i> Sync mode - one version available
+                    </div>
+                `;
+            }
+        } else {
+            snapshotsList.innerHTML = `
+                <div class="alert alert-warning mb-0">
+                    <i class="bi bi-exclamation-triangle"></i> ${data.message}
+                </div>
+            `;
+        }
+    } catch (error) {
+        snapshotsList.innerHTML = `
+            <div class="alert alert-danger mb-0">
+                <i class="bi bi-x-circle"></i> Error: ${error.message}
+            </div>
+        `;
+    }
+}
+
+function hideRestoreFiles(name) {
+    const container = document.getElementById(`restoreFiles_${name}`);
+    container.style.display = 'none';
+}
+
+async function executeRestoreFiles(name) {
+    const snapshotSelect = document.getElementById(`snapshot_${name}`);
+
+    const snapshot = snapshotSelect ? snapshotSelect.value : null;
+
+    // Get target path from sessionStorage (temporary) or use null for original path
+    const storageKey = `tempPath_files_${name}`;
+    const tempPath = sessionStorage.getItem(storageKey);
+    const restorePath = tempPath || null;
+
+    // Confirmation
+    const displayPath = restorePath || 'original location';
+    const confirmMsg = `Are you sure you want to restore files "${name}"?
+${snapshot ? `Snapshot: ${snapshot}` : 'Sync mode'}
+Target: ${displayPath}`;
+
+    if (!confirm(confirmMsg)) {
+        return;
+    }
+
+    // Show progress area
+    const progressArea = document.getElementById('progressArea');
+    const progressTitle = document.getElementById('progressTitle');
+    progressTitle.textContent = `Restoring files in progress: ${name}`;
+    progressArea.style.display = 'block';
+
+    try {
+        let url = `/restore/files/${name}`;
+        const params = new URLSearchParams();
+        if (snapshot) params.append('snapshot', snapshot);
+        if (restorePath) params.append('restore_path', restorePath);
+
+        if (params.toString()) {
+            url += '?' + params.toString();
+        }
+
+        const response = await fetch(url, {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            // Restore started - progress updates will come via WebSocket
+            hideRestoreFiles(name);
+        } else {
+            progressArea.style.display = 'none';
+            showAlert(`Error starting restore: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        progressArea.style.display = 'none';
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function showRestoreDatabase(name) {
+    const container = document.getElementById(`restoreDatabase_${name}`);
+    const backupsList = document.getElementById(`backupsList_${name}`);
+
+    container.style.display = 'block';
+
+    try {
+        const response = await fetch(`/restore/database/${name}/list`);
+        const data = await response.json();
+
+        if (data.success && data.backups.length > 0) {
+            backupsList.innerHTML = `
+                <select class="form-select form-select-sm" id="backupFile_${name}">
+                    ${data.backups.map(b => `<option value="${b}">${b}</option>`).join('')}
+                </select>
+                <small class="text-muted">${data.backups.length} available backups</small>
+            `;
+        } else {
+            backupsList.innerHTML = `
+                <div class="alert alert-warning mb-0">
+                    <i class="bi bi-exclamation-triangle"></i> ${data.message || 'No backups found'}
+                </div>
+            `;
+        }
+    } catch (error) {
+        backupsList.innerHTML = `
+            <div class="alert alert-danger mb-0">
+                <i class="bi bi-x-circle"></i> Error: ${error.message}
+            </div>
+        `;
+    }
+}
+
+function hideRestoreDatabase(name) {
+    const container = document.getElementById(`restoreDatabase_${name}`);
+    container.style.display = 'none';
+}
+
+async function executeRestoreDatabase(name) {
+    const backupFileSelect = document.getElementById(`backupFile_${name}`);
+
+    if (!backupFileSelect) {
+        showAlert('No backups available', 'warning');
+        return;
+    }
+
+    const backupFile = backupFileSelect.value;
+
+    // Get target database from sessionStorage (temporary) or use null for original database
+    const storageKey = `tempPath_database_${name}`;
+    const tempDatabase = sessionStorage.getItem(storageKey);
+
+    // Confirmation with warning
+    const targetInfo = tempDatabase ? `\nTarget database: ${tempDatabase}` : '';
+    const confirmMsg = `WARNING!
+
+Restore will OVERWRITE the existing database "${name}"!
+
+Backup: ${backupFile}${targetInfo}
+
+Are you sure you want to continue?`;
+
+    if (!confirm(confirmMsg)) {
+        return;
+    }
+
+    // Show progress area
+    const progressArea = document.getElementById('progressArea');
+    const progressTitle = document.getElementById('progressTitle');
+    progressTitle.textContent = `Database restore in progress: ${name}`;
+    progressArea.style.display = 'block';
+
+    try {
+        let url = `/restore/database/${name}?backup_file=${encodeURIComponent(backupFile)}`;
+        if (tempDatabase) {
+            url += `&target_database=${encodeURIComponent(tempDatabase)}`;
+        }
+
+        const response = await fetch(url, {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            // Restore started - progress updates will come via WebSocket
+            hideRestoreDatabase(name);
+        } else {
+            progressArea.style.display = 'none';
+            showAlert(`Error starting restore: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        progressArea.style.display = 'none';
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function showRestoreGitea(name) {
+    const container = document.getElementById(`restoreGitea_${name}`);
+    const backupsList = document.getElementById(`giteaBackupsList_${name}`);
+
+    container.style.display = 'block';
+
+    try {
+        const response = await fetch(`/restore/gitea/${name}/list`);
+        const data = await response.json();
+
+        if (data.success && data.backups.length > 0) {
+            backupsList.innerHTML = `
+                <select class="form-select form-select-sm" id="giteaBackupFile_${name}">
+                    ${data.backups.map(b => `<option value="${b}">${b}</option>`).join('')}
+                </select>
+                <small class="text-muted">${data.backups.length} available backups</small>
+            `;
+        } else {
+            backupsList.innerHTML = `
+                <div class="alert alert-warning mb-0">
+                    <i class="bi bi-exclamation-triangle"></i> ${data.message || 'No backups found'}
+                </div>
+            `;
+        }
+    } catch (error) {
+        backupsList.innerHTML = `
+            <div class="alert alert-danger mb-0">
+                <i class="bi bi-x-circle"></i> Error: ${error.message}
+            </div>
+        `;
+    }
+}
+
+function hideRestoreGitea(name) {
+    const container = document.getElementById(`restoreGitea_${name}`);
+    container.style.display = 'none';
+}
+
+async function executeRestoreGitea(name) {
+    const backupFileSelect = document.getElementById(`giteaBackupFile_${name}`);
+
+    if (!backupFileSelect) {
+        showAlert('No backups available', 'warning');
+        return;
+    }
+
+    const backupFile = backupFileSelect.value;
+
+    // Get target path from sessionStorage (temporary) or use null for original path
+    const storageKey = `tempPath_gitea_${name}`;
+    const tempPath = sessionStorage.getItem(storageKey);
+
+    // Confirmation with warning
+    const targetInfo = tempPath ? `\nTarget path: ${tempPath}` : '';
+    const confirmMsg = `CRITICAL WARNING!
+
+Preparing restore of Gitea instance "${name}"!
+
+MANUAL STEPS REQUIRED:
+1. The system will download and extract the backup to the server
+2. You must STOP the Gitea service
+3. Follow the instructions in the log
+
+Backup: ${backupFile}${targetInfo}
+
+Continue with restore preparation?`;
+
+    if (!confirm(confirmMsg)) {
+        return;
+    }
+
+    showAlert(`Preparing Gitea restore: ${name}...`, 'info');
+
+    try {
+        let url = `/restore/gitea/${name}?backup_file=${encodeURIComponent(backupFile)}`;
+        if (tempPath) {
+            url += `&restore_path=${encodeURIComponent(tempPath)}`;
+        }
+
+        const response = await fetch(url, {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            // Show detailed instructions in alert
+            let instructions = `Restore prepared! Follow these steps:\n\n`;
+            if (data.log) {
+                instructions += data.log;
+            }
+
+            showAlert(`
+                <strong>Gitea ${name} restore prepared!</strong><br>
+                <small class="text-muted">${data.message}</small><br><br>
+                <strong>Instructions:</strong><br>
+                <pre class="mb-0 mt-2" style="max-height: 300px; overflow-y: auto; font-size: 0.85em;">${data.log || 'Check logs for details'}</pre>
+            `, 'warning');
+            hideRestoreGitea(name);
+        } else {
+            showAlert(`Error preparing restore: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+// WebSocket connection for progress updates
+let ws = null;
+let reconnectInterval = null;
+
+function connectWebSocket() {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws/progress`;
+
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen = () => {
+        console.log('WebSocket connected');
+        if (reconnectInterval) {
+            clearInterval(reconnectInterval);
+            reconnectInterval = null;
+        }
+    };
+
+    ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        handleProgressUpdate(data);
+    };
+
+    ws.onclose = () => {
+        console.log('WebSocket disconnected, reconnecting...');
+        if (!reconnectInterval) {
+            reconnectInterval = setInterval(() => {
+                connectWebSocket();
+            }, 5000);
+        }
+    };
+
+    ws.onerror = (error) => {
+        console.error('WebSocket error:', error);
+    };
+}
+
+function handleProgressUpdate(data) {
+    console.log('Progress update received:', data); // Debug logging
+
+    // Ignore updates that don't belong to the restore page
+    if (!data.task_id || !data.task_id.startsWith('restore_')) {
+        console.log('Ignoring non-restore progress update:', data.task_id);
+        return;
+    }
+
+    const progressArea = document.getElementById('progressArea');
+    const progressBar = document.getElementById('progressBar');
+    const progressTitle = document.getElementById('progressTitle');
+    const progressMessage = document.getElementById('progressMessage');
+
+    const percentage = data.progress || data.percentage || 0;
+
+    if (data.status === 'running') {
+        progressArea.style.display = 'block';
+        progressBar.style.width = percentage + '%';
+        progressBar.setAttribute('aria-valuenow', percentage);
+        progressBar.textContent = percentage + '%';
+        progressMessage.textContent = data.message || '';
+
+        // If progress is 100%, add success color
+        if (percentage >= 100) {
+            progressBar.classList.remove('progress-bar-striped', 'progress-bar-animated');
+            progressBar.classList.add('bg-success');
+        }
+    } else if (data.status === 'completed') {
+        // Successful completion - green color
+        progressBar.style.width = '100%';
+        progressBar.setAttribute('aria-valuenow', 100);
+        progressBar.textContent = '100%';
+        progressBar.classList.remove('progress-bar-striped', 'progress-bar-animated');
+        progressBar.classList.add('bg-success');
+        progressMessage.textContent = data.message || 'Completed!';
+        showAlert(data.message || 'Restore successful!', 'success');
+
+        // Clear temporary paths from sessionStorage on successful restore
+        clearAllTempPaths();
+
+        // Hide progress after 5 seconds
+        setTimeout(() => {
+            progressArea.style.display = 'none';
+            progressBar.style.width = '0%';
+            progressBar.className = 'progress-bar progress-bar-striped progress-bar-animated';
+            progressMessage.textContent = '';
+        }, 5000);
+    } else if (data.status === 'error') {
+        // Error - red color
+        progressBar.style.width = '100%';
+        progressBar.setAttribute('aria-valuenow', 100);
+        progressBar.textContent = '100%';
+        progressBar.classList.remove('progress-bar-striped', 'progress-bar-animated');
+        progressBar.classList.add('bg-danger');
+        progressMessage.textContent = data.message || 'Error!';
+        showAlert(data.message || 'Restore error!', 'danger');
+
+        setTimeout(() => {
+            progressArea.style.display = 'none';
+            progressBar.style.width = '0%';
+            progressBar.className = 'progress-bar progress-bar-striped progress-bar-animated';
+            progressMessage.textContent = '';
+        }, 5000);
+    }
+}
+
+// Function to clear all temporary paths
+function clearAllTempPaths() {
+    const keysToRemove = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (key && key.startsWith('tempPath_')) {
+            keysToRemove.push(key);
+        }
+    }
+
+    // Remove keys and update display
+    keysToRemove.forEach(key => {
+        const parts = key.split('_');
+        if (parts.length >= 3) {
+            const name = parts.slice(2).join('_');
+            sessionStorage.removeItem(key);
+
+            // Update display back to original
+            const targetSpan = document.getElementById(`targetPath_${name}`);
+            if (targetSpan) {
+                // Get original path from data attribute or from text
+                const originalText = targetSpan.getAttribute('data-original') || targetSpan.textContent.replace(' (temporary path)', '');
+                targetSpan.textContent = originalText;
+                targetSpan.classList.remove('text-primary', 'fw-bold');
+                targetSpan.classList.add('text-muted');
+            }
+        }
+    });
+}
+
+// Connect WebSocket on page load
+document.addEventListener('DOMContentLoaded', function() {
+    connectWebSocket();
+
+    // Go through all keys in sessionStorage
+    for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (key && key.startsWith('tempPath_')) {
+            const parts = key.split('_');
+            if (parts.length >= 3) {
+                const type = parts[1];
+                const name = parts.slice(2).join('_');
+                const tempPath = sessionStorage.getItem(key);
+
+                // Update display
+                const targetSpan = document.getElementById(`targetPath_${name}`);
+                if (targetSpan && tempPath) {
+                    targetSpan.textContent = `${tempPath} (temporary path)`;
+                    targetSpan.classList.remove('text-muted');
+                    targetSpan.classList.add('text-primary', 'fw-bold');
+                }
+            }
+        }
+    }
+});
+</script>
+{% endblock %}

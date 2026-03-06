@@ -1,0 +1,1082 @@
+{% extends "base.html" %}
+
+{% block title %}Configuration - Backup System{% endblock %}
+{% block nav_config %}active{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pb-2 mb-3 border-bottom">
+    <h1 class="h2">Configuration</h1>
+    <div class="btn-toolbar mb-2 mb-md-0">
+        <button type="button" class="btn btn-secondary" onclick="reloadConfig()">
+            <i class="bi bi-arrow-clockwise"></i> Reload
+        </button>
+    </div>
+</div>
+
+<!-- Alert for messages -->
+<div id="alertContainer"></div>
+
+<!-- Offline warning -->
+<div id="offlineWarning" class="alert alert-warning alert-dismissible fade" role="alert" style="display: none;">
+    <i class="bi bi-wifi-off"></i>
+    <strong>Warning:</strong> Browser reports offline status.
+    The application should work locally, but some features may be limited.
+    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+</div>
+
+<!-- Backup server -->
+<div class="card">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-server"></i> Backup Server (FreeBSD)</h5>
+    </div>
+    <div class="card-body">
+        <div class="row">
+            <div class="col-md-6">
+                <table class="table table-sm">
+                    <tr>
+                        <th width="30%">Host:</th>
+                        <td>{{ config.backup_server.host }}</td>
+                    </tr>
+                    <tr>
+                        <th>Port:</th>
+                        <td>{{ config.backup_server.port }}</td>
+                    </tr>
+                    <tr>
+                        <th>User:</th>
+                        <td>{{ config.backup_server.username }}</td>
+                    </tr>
+                    <tr>
+                        <th>Password:</th>
+                        <td><code>***********</code></td>
+                    </tr>
+                    <tr>
+                        <th>Backup Directory:</th>
+                        <td><code>{{ config.backup_server.backup_dir }}</code></td>
+                    </tr>
+                    <tr>
+                        <th>MAC Address:</th>
+                        <td><code>{{ config.backup_server.mac_address }}</code></td>
+                    </tr>
+                </table>
+            </div>
+            <div class="col-md-6">
+                <h6>Server Status</h6>
+                <div id="serverStatusContainer" class="p-3 border rounded bg-light">
+                    <p class="text-muted mb-0">
+                        <i class="bi bi-question-circle"></i> Server status has not been checked yet
+                    </p>
+                </div>
+                <div class="mt-3">
+                    <button class="btn btn-primary me-2" onclick="checkServerStatus()">
+                        <i class="bi bi-search"></i> Detect Status
+                    </button>
+                    <button class="btn btn-success" onclick="wakeUpServer()">
+                        <i class="bi bi-power"></i> Wake Up Server
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Files for backup -->
+{% if config.file_backups %}
+    {% for fb in config.file_backups %}
+    <div class="card">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <h5 class="mb-0">
+                <i class="bi bi-folder"></i> Files: {{ fb.name }}
+                {% if fb.ssh_host %}
+                    <span class="badge bg-info ms-2">Remote</span>
+                {% else %}
+                    <span class="badge bg-primary ms-2">Local</span>
+                {% endif %}
+            </h5>
+            <div class="d-flex align-items-center gap-2">
+                <button class="btn btn-sm btn-outline-secondary" onclick="showDescriptionModal('files', '{{ fb.name }}', '{{ fb.description }}')">
+                    <i class="bi bi-card-text"></i> Description
+                </button>
+                {% if fb.enabled %}
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch"
+                           id="select_files_{{ fb.name }}"
+                           {% if fb.selected_for_backup %}checked{% endif %}
+                           onchange="saveCheckboxState('files', '{{ fb.name }}', this.checked)">
+                    <label class="form-check-label" for="select_files_{{ fb.name }}">
+                        Selected for backup
+                    </label>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+        <div class="card-body">
+            {% if fb.description %}
+            <div class="alert alert-info mb-3">
+                <strong><i class="bi bi-info-circle"></i> Description:</strong> {{ fb.description }}
+            </div>
+            {% endif %}
+            <div class="row">
+                <div class="col-md-6">
+                    <h6>Basic Settings</h6>
+                    <table class="table table-sm">
+                        <tr>
+                            <th width="40%">Name:</th>
+                            <td><strong>{{ fb.name }}</strong></td>
+                        </tr>
+                        <tr>
+                            <th>Source Path:</th>
+                            <td><code>{{ fb.source_path }}</code></td>
+                        </tr>
+                        <tr>
+                            <th>Status:</th>
+                            <td>
+                                {% if fb.enabled %}
+                                    <span class="badge bg-success">Active</span>
+                                {% else %}
+                                    <span class="badge bg-secondary">Inactive</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>Type:</th>
+                            <td>
+                                {% if fb.ssh_host %}
+                                    <span class="badge bg-info">Remote Files</span>
+                                {% else %}
+                                    <span class="badge bg-primary">Local Files</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                    </table>
+                </div>
+                <div class="col-md-6">
+                    {% if fb.ssh_host %}
+                        <h6>SSH Connection to Source</h6>
+                        <table class="table table-sm">
+                            <tr>
+                                <th width="40%">SSH Host:</th>
+                                <td>{{ fb.ssh_host }}</td>
+                            </tr>
+                            <tr>
+                                <th>SSH Port:</th>
+                                <td>{{ fb.ssh_port }}</td>
+                            </tr>
+                            <tr>
+                                <th>SSH User:</th>
+                                <td>{{ fb.ssh_username }}</td>
+                            </tr>
+                            <tr>
+                                <th>SSH Password:</th>
+                                <td><code>***********</code></td>
+                            </tr>
+                            <tr>
+                                <th>MAC Address:</th>
+                                <td><code>{{ fb.mac_address or 'Not configured' }}</code></td>
+                            </tr>
+                        </table>
+
+                        <h6 class="mt-3">Server Status</h6>
+                        <div id="fileServerStatusContainer_{{ fb.name }}" class="p-3 border rounded bg-light">
+                            <p class="text-muted mb-0">
+                                <i class="bi bi-question-circle"></i> Server status has not been checked yet
+                            </p>
+                        </div>
+                        <div class="mt-3">
+                            <button class="btn btn-primary me-2" onclick="checkFileServerStatus('{{ fb.name }}')">
+                                <i class="bi bi-search"></i> Detect Status
+                            </button>
+                            {% if fb.mac_address %}
+                            <button class="btn btn-success" onclick="wakeUpFileServer('{{ fb.name }}')">
+                                <i class="bi bi-power"></i> Wake Up Server
+                            </button>
+                            {% endif %}
+                        </div>
+                    {% else %}
+                        <div class="alert alert-info">
+                            <i class="bi bi-info-circle"></i>
+                            These are local files on this computer. No SSH connection or Wake-on-LAN is needed.
+                        </div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+{% else %}
+    <div class="card">
+        <div class="card-header">
+            <h5 class="mb-0"><i class="bi bi-folder"></i> Files for Backup</h5>
+        </div>
+        <div class="card-body">
+            <p class="text-muted">No files for backup</p>
+        </div>
+    </div>
+{% endif %}
+
+<!-- Databases -->
+{% if config.databases %}
+    {% for db in config.databases %}
+    <div class="card">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <h5 class="mb-0"><i class="bi bi-database"></i> Database: {{ db.name }}</h5>
+            <div class="d-flex align-items-center gap-2">
+                <button class="btn btn-sm btn-outline-secondary" onclick="showDescriptionModal('databases', '{{ db.name }}', '{{ db.description }}')">
+                    <i class="bi bi-card-text"></i> Description
+                </button>
+                {% if db.enabled %}
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch"
+                           id="select_db_{{ db.name }}"
+                           {% if db.selected_for_backup %}checked{% endif %}
+                           onchange="saveCheckboxState('databases', '{{ db.name }}', this.checked)">
+                    <label class="form-check-label" for="select_db_{{ db.name }}">
+                        Selected for backup
+                    </label>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+        <div class="card-body">
+            {% if db.description %}
+            <div class="alert alert-info mb-3">
+                <strong><i class="bi bi-info-circle"></i> Description:</strong> {{ db.description }}
+            </div>
+            {% endif %}
+            <div class="row">
+                <div class="col-md-6">
+                    <h6>Database Settings</h6>
+                    <table class="table table-sm">
+                        <tr>
+                            <th width="40%">Name:</th>
+                            <td><strong>{{ db.name }}</strong></td>
+                        </tr>
+                        <tr>
+                            <th>Type:</th>
+                            <td>{{ db.type }}</td>
+                        </tr>
+                        <tr>
+                            <th>Host:</th>
+                            <td>{{ db.host }}</td>
+                        </tr>
+                        <tr>
+                            <th>Port:</th>
+                            <td>{{ db.port }}</td>
+                        </tr>
+                        <tr>
+                            <th>User:</th>
+                            <td>{{ db.username }}</td>
+                        </tr>
+                        <tr>
+                            <th>Password:</th>
+                            <td><code>***********</code></td>
+                        </tr>
+                        <tr>
+                            <th>Database Name:</th>
+                            <td><strong>{{ db.database_name }}</strong></td>
+                        </tr>
+                        <tr>
+                            <th>Status:</th>
+                            <td>
+                                {% if db.enabled %}
+                                    <span class="badge bg-success">Active</span>
+                                {% else %}
+                                    <span class="badge bg-secondary">Inactive</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                    </table>
+                </div>
+                <div class="col-md-6">
+                    {% if db.ssh_host %}
+                    <h6>SSH Connection to DB Server</h6>
+                    <table class="table table-sm">
+                        <tr>
+                            <th width="40%">SSH Host:</th>
+                            <td>{{ db.ssh_host }}</td>
+                        </tr>
+                        <tr>
+                            <th>SSH Port:</th>
+                            <td>{{ db.ssh_port }}</td>
+                        </tr>
+                        <tr>
+                            <th>SSH User:</th>
+                            <td>{{ db.ssh_username }}</td>
+                        </tr>
+                        <tr>
+                            <th>SSH Password:</th>
+                            <td><code>***********</code></td>
+                        </tr>
+                        <tr>
+                            <th>MAC Address:</th>
+                            <td><code>{{ db.mac_address }}</code></td>
+                        </tr>
+                    </table>
+
+                    <h6 class="mt-3">Server Status</h6>
+                    <div id="dbServerStatusContainer_{{ db.name }}" class="p-3 border rounded bg-light">
+                        <p class="text-muted mb-0">
+                            <i class="bi bi-question-circle"></i> Server status has not been checked yet
+                        </p>
+                    </div>
+                    <div class="mt-3">
+                        <button class="btn btn-primary me-2" onclick="checkDatabaseServerStatus('{{ db.name }}')">
+                            <i class="bi bi-search"></i> Detect Status
+                        </button>
+                        <button class="btn btn-success" onclick="wakeUpDatabaseServer('{{ db.name }}')">
+                            <i class="bi bi-power"></i> Wake Up Server
+                        </button>
+                    </div>
+                    {% else %}
+                    <div class="alert alert-info">
+                        <i class="bi bi-info-circle"></i>
+                        This is a local database on this computer. No SSH connection or Wake-on-LAN is needed.
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+{% else %}
+    <div class="card">
+        <div class="card-header">
+            <h5 class="mb-0"><i class="bi bi-database"></i> Databases</h5>
+        </div>
+        <div class="card-body">
+            <p class="text-muted">No databases for backup</p>
+        </div>
+    </div>
+{% endif %}
+
+<!-- Gitea instances -->
+{% if config.giteas %}
+    {% for gitea in config.giteas %}
+    <div class="card">
+        <div class="card-header bg-warning text-dark d-flex justify-content-between align-items-center">
+            <h5 class="mb-0"><i class="bi bi-git"></i> Gitea: {{ gitea.name }}</h5>
+            <div class="d-flex align-items-center gap-2">
+                <button class="btn btn-sm btn-outline-dark" onclick="showDescriptionModal('giteas', '{{ gitea.name }}', '{{ gitea.description }}')">
+                    <i class="bi bi-card-text"></i> Description
+                </button>
+                {% if gitea.enabled %}
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch"
+                           id="select_gitea_{{ gitea.name }}"
+                           {% if gitea.selected_for_backup %}checked{% endif %}
+                           onchange="saveCheckboxState('giteas', '{{ gitea.name }}', this.checked)">
+                    <label class="form-check-label" for="select_gitea_{{ gitea.name }}">
+                        Selected for backup
+                    </label>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+        <div class="card-body">
+            {% if gitea.description %}
+            <div class="alert alert-info mb-3">
+                <strong><i class="bi bi-info-circle"></i> Description:</strong> {{ gitea.description }}
+            </div>
+            {% endif %}
+            <div class="row">
+                <div class="col-md-6">
+                    <h6>Basic Settings</h6>
+                    <table class="table table-sm">
+                        <tr>
+                            <th width="40%">Instance Name:</th>
+                            <td><strong>{{ gitea.name }}</strong></td>
+                        </tr>
+                        <tr>
+                            <th>Gitea User:</th>
+                            <td><code>{{ gitea.gitea_user }}</code></td>
+                        </tr>
+                        <tr>
+                            <th>Gitea Binary:</th>
+                            <td><code>{{ gitea.gitea_path }}</code></td>
+                        </tr>
+                        <tr>
+                            <th>Configuration File:</th>
+                            <td><code>{{ gitea.config_path }}</code></td>
+                        </tr>
+                        <tr>
+                            <th>Temporary Directory:</th>
+                            <td><code>{{ gitea.backup_temp_dir }}</code></td>
+                        </tr>
+                        <tr>
+                            <th>Status:</th>
+                            <td>
+                                {% if gitea.enabled %}
+                                    <span class="badge bg-success">Active</span>
+                                {% else %}
+                                    <span class="badge bg-secondary">Inactive</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                    </table>
+
+                    <div class="alert alert-info mt-3">
+                        <i class="bi bi-info-circle"></i>
+                        <strong>Important information:</strong>
+                        <ul class="mb-0 mt-2 small">
+                            <li>Backup uses the official <code>gitea dump</code> command</li>
+                            <li>Backup contains: database, repositories, configuration, attachments, LFS</li>
+                            <li>Output file: <code>gitea-dump-{timestamp}.zip</code></li>
+                            <li>Restore requires stopping the Gitea service</li>
+                            <li>SSH user must have <code>sudo</code> permissions</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="col-md-6">
+                    <h6>SSH Connection to Gitea Server</h6>
+                    <table class="table table-sm">
+                        <tr>
+                            <th width="40%">SSH Host:</th>
+                            <td>{{ gitea.ssh_host }}</td>
+                        </tr>
+                        <tr>
+                            <th>SSH Port:</th>
+                            <td>{{ gitea.ssh_port }}</td>
+                        </tr>
+                        <tr>
+                            <th>SSH User:</th>
+                            <td>{{ gitea.ssh_username }}</td>
+                        </tr>
+                        <tr>
+                            <th>SSH Authentication:</th>
+                            <td>
+                                {% if gitea.ssh_key_path %}
+                                    <span class="badge bg-success">SSH Key</span>
+                                    <br><small class="text-muted">{{ gitea.ssh_key_path }}</small>
+                                {% elif gitea.ssh_password %}
+                                    <span class="badge bg-warning">Password (not recommended)</span>
+                                {% else %}
+                                    <span class="badge bg-danger">Configuration error!</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>NOPASSWD sudoers:</th>
+                            <td>
+                                <span class="badge bg-info">Test with "Detect Status"</span>
+                                <br><small class="text-muted">Must be configured in /etc/sudoers.d/gitea-backup</small>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>MAC Address:</th>
+                            <td><code>{{ gitea.mac_address or 'Not configured' }}</code></td>
+                        </tr>
+                    </table>
+
+                    <h6 class="mt-3">Server Status</h6>
+                    <div id="giteaServerStatusContainer_{{ gitea.name }}" class="p-3 border rounded bg-light">
+                        <p class="text-muted mb-0">
+                            <i class="bi bi-question-circle"></i> Server status has not been checked yet
+                        </p>
+                    </div>
+                    <div class="mt-3">
+                        <button class="btn btn-primary me-2" onclick="checkGiteaServerStatus('{{ gitea.name }}')">
+                            <i class="bi bi-search"></i> Detect Status
+                        </button>
+                        {% if gitea.mac_address %}
+                        <button class="btn btn-success" onclick="wakeUpGiteaServer('{{ gitea.name }}')">
+                            <i class="bi bi-power"></i> Wake Up Server
+                        </button>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+{% else %}
+    <div class="card">
+        <div class="card-header bg-warning text-dark">
+            <h5 class="mb-0"><i class="bi bi-git"></i> Gitea Instances</h5>
+        </div>
+        <div class="card-body">
+            <p class="text-muted">No Gitea instances for backup</p>
+        </div>
+    </div>
+{% endif %}
+
+<!-- General settings -->
+<div class="card">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-gear"></i> General Settings</h5>
+    </div>
+    <div class="card-body">
+        <div class="row">
+            <div class="col-md-6">
+                <table class="table table-sm">
+                    <tr>
+                        <th width="50%">Compression (databases):</th>
+                        <td>
+                            {% if config.settings.compression %}
+                                <span class="badge bg-success">Enabled</span>
+                            {% else %}
+                                <span class="badge bg-secondary">Disabled</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>Timestamp Format (databases):</th>
+                        <td><code>{{ config.settings.timestamp_format }}</code></td>
+                    </tr>
+                </table>
+                <div class="alert alert-info mt-3">
+                    <i class="bi bi-info-circle"></i>
+                    <strong>Files:</strong> Copied incrementally using rsync (only new and changed files).
+                    <br>
+                    <strong>Databases:</strong> Dumps are created with timestamp and compression.
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Manual editing -->
+<div class="card">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-pencil"></i> Edit Configuration</h5>
+    </div>
+    <div class="card-body">
+        <div class="alert alert-info">
+            <i class="bi bi-info-circle"></i>
+            To edit the configuration, modify the file: <code>config/backup_config.yaml</code>
+            <br>
+            After saving changes, click the "Reload" button in the upper right corner.
+        </div>
+    </div>
+</div>
+
+<!-- Modal for editing description -->
+<div class="modal fade" id="descriptionModal" tabindex="-1" aria-labelledby="descriptionModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="descriptionModalLabel">
+                    <i class="bi bi-card-text"></i> Edit Description
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted">
+                    Item: <strong id="descriptionItemName"></strong>
+                </p>
+                <div class="mb-3">
+                    <label for="descriptionText" class="form-label">Description:</label>
+                    <textarea class="form-control" id="descriptionText" rows="5"
+                              placeholder="Write a description of what this item is used for..."></textarea>
+                    <small class="form-text text-muted">
+                        A description helps better identify the purpose of this backup.
+                    </small>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">
+                    <i class="bi bi-x-circle"></i> Cancel
+                </button>
+                <button type="button" class="btn btn-primary" onclick="saveDescription()">
+                    <i class="bi bi-save"></i> Save
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+// Helper function to check online status and perform fetch with better error handling
+async function safeFetch(url, options = {}) {
+    // Note: navigator.onLine may be false even when localhost works
+    // So we use this check only for warning, not for blocking
+    if (!navigator.onLine) {
+        console.warn('Browser reports offline status, but attempting request to localhost...');
+    }
+
+    try {
+        const response = await fetch(url, options);
+        return response;
+    } catch (error) {
+        // Improved error message
+        if (error.name === 'TypeError' && error.message.includes('fetch')) {
+            console.error('Fetch failed - application may be unavailable or browser is blocking requests', error);
+            throw new Error('Application is unavailable. Check if the server is running.');
+        }
+        throw error;
+    }
+}
+
+async function saveCheckboxState(type, name, selected) {
+    try {
+        const response = await safeFetch('/config/update-selection', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                type: type,
+                name: name,
+                selected: selected
+            })
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            console.log(`Selection for ${name} saved: ${selected}`);
+            showAlert(`Selection for ${name} saved`, 'success');
+        } else {
+            console.error('Error saving selection:', data.message);
+            showAlert(`Error saving: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        console.error('Error saving selection:', error);
+        showAlert('Error saving selection: ' + error.message, 'danger');
+    }
+}
+
+function showAlert(message, type = 'info') {
+    const alertHtml = `
+        <div class="alert alert-${type} alert-dismissible fade show" role="alert">
+            ${message}
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+    `;
+    document.getElementById('alertContainer').innerHTML = alertHtml;
+
+    setTimeout(() => {
+        const alert = document.querySelector('.alert');
+        if (alert) {
+            alert.classList.remove('show');
+            setTimeout(() => alert.remove(), 150);
+        }
+    }, 5000);
+}
+
+async function reloadConfig() {
+    showAlert('Loading configuration...', 'info');
+
+    try {
+        const response = await safeFetch('/config/reload', {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            showAlert('Configuration loaded successfully!', 'success');
+            setTimeout(() => location.reload(), 1000);
+        } else {
+            showAlert(`Error loading: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function checkServerStatus() {
+    const statusContainer = document.getElementById('serverStatusContainer');
+
+    // Show loading state
+    statusContainer.innerHTML = `
+        <p class="text-muted mb-0">
+            <i class="bi bi-hourglass-split"></i> Checking server status...
+        </p>
+    `;
+
+    try {
+        const response = await safeFetch('/server/status');
+        const data = await response.json();
+
+        if (data.online) {
+            statusContainer.innerHTML = `
+                <p class="text-success mb-0">
+                    <i class="bi bi-check-circle-fill"></i> <strong>ONLINE</strong>
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+            `;
+            showAlert('Server is online!', 'success');
+        } else {
+            statusContainer.innerHTML = `
+                <p class="text-danger mb-0">
+                    <i class="bi bi-x-circle-fill"></i> <strong>OFFLINE</strong>
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+            `;
+            showAlert('Server is offline', 'warning');
+        }
+    } catch (error) {
+        statusContainer.innerHTML = `
+            <p class="text-danger mb-0">
+                <i class="bi bi-exclamation-triangle-fill"></i> <strong>ERROR</strong>
+                <br>
+                <small>Failed to check server status</small>
+            </p>
+        `;
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function wakeUpServer() {
+    showAlert('Sending Wake-on-LAN packet...', 'info');
+
+    try {
+        const response = await safeFetch('/server/wakeup', {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            showAlert(data.message, 'success');
+
+            // Automatically check status after 5 seconds
+            setTimeout(() => {
+                showAlert('Checking server status...', 'info');
+                checkServerStatus();
+            }, 5000);
+        } else {
+            showAlert(`Error: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function checkDatabaseServerStatus(dbName) {
+    const statusContainer = document.getElementById(`dbServerStatusContainer_${dbName}`);
+
+    // Show loading state
+    statusContainer.innerHTML = `
+        <p class="text-muted mb-0">
+            <i class="bi bi-hourglass-split"></i> Checking server status...
+        </p>
+    `;
+
+    try {
+        const response = await safeFetch(`/database/${dbName}/status`);
+        const data = await response.json();
+
+        if (data.online) {
+            statusContainer.innerHTML = `
+                <p class="text-success mb-0">
+                    <i class="bi bi-check-circle-fill"></i> <strong>ONLINE</strong>
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+            `;
+            showAlert(`Database server ${dbName} is online!`, 'success');
+        } else {
+            statusContainer.innerHTML = `
+                <p class="text-danger mb-0">
+                    <i class="bi bi-x-circle-fill"></i> <strong>OFFLINE</strong>
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+            `;
+            showAlert(`Database server ${dbName} is offline`, 'warning');
+        }
+    } catch (error) {
+        statusContainer.innerHTML = `
+            <p class="text-danger mb-0">
+                <i class="bi bi-exclamation-triangle-fill"></i> <strong>ERROR</strong>
+                <br>
+                <small>Failed to check server status</small>
+            </p>
+        `;
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function wakeUpDatabaseServer(dbName) {
+    showAlert(`Sending Wake-on-LAN packet to database server ${dbName}...`, 'info');
+
+    try {
+        const response = await safeFetch(`/database/${dbName}/wakeup`, {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            showAlert(data.message, 'success');
+
+            // Automatically check status after 5 seconds
+            setTimeout(() => {
+                showAlert(`Checking database server ${dbName} status...`, 'info');
+                checkDatabaseServerStatus(dbName);
+            }, 5000);
+        } else {
+            showAlert(`Error: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function checkFileServerStatus(name) {
+    const statusContainer = document.getElementById(`fileServerStatusContainer_${name}`);
+
+    // Show loading state
+    statusContainer.innerHTML = `
+        <p class="text-muted mb-0">
+            <i class="bi bi-hourglass-split"></i> Checking server status...
+        </p>
+    `;
+
+    try {
+        const response = await safeFetch(`/files/${name}/status`);
+        const data = await response.json();
+
+        if (data.online) {
+            statusContainer.innerHTML = `
+                <p class="text-success mb-0">
+                    <i class="bi bi-check-circle-fill"></i> <strong>ONLINE</strong>
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+            `;
+            showAlert(`Source server for ${name} is online!`, 'success');
+        } else {
+            statusContainer.innerHTML = `
+                <p class="text-danger mb-0">
+                    <i class="bi bi-x-circle-fill"></i> <strong>OFFLINE</strong>
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+            `;
+            showAlert(`Source server for ${name} is offline`, 'warning');
+        }
+    } catch (error) {
+        statusContainer.innerHTML = `
+            <p class="text-danger mb-0">
+                <i class="bi bi-exclamation-triangle-fill"></i> <strong>ERROR</strong>
+                <br>
+                <small>Failed to check server status</small>
+            </p>
+        `;
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function wakeUpFileServer(name) {
+    showAlert(`Sending Wake-on-LAN packet to source server ${name}...`, 'info');
+
+    try {
+        const response = await safeFetch(`/files/${name}/wakeup`, {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            showAlert(data.message, 'success');
+
+            // Automatically check status after 5 seconds
+            setTimeout(() => {
+                showAlert(`Checking source server ${name} status...`, 'info');
+                checkFileServerStatus(name);
+            }, 5000);
+        } else {
+            showAlert(`Error: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function checkGiteaServerStatus(giteaName) {
+    const statusContainer = document.getElementById(`giteaServerStatusContainer_${giteaName}`);
+
+    // Show loading state
+    statusContainer.innerHTML = `
+        <p class="text-muted mb-0">
+            <i class="bi bi-hourglass-split"></i> Checking server status and verifying paths...
+        </p>
+    `;
+
+    try {
+        const response = await safeFetch(`/gitea/${giteaName}/status`);
+        const data = await response.json();
+
+        if (data.online) {
+            let pathsHtml = '';
+
+            if (data.paths_verified && data.paths) {
+                // Icons for individual paths
+                const pathLabels = {
+                    'gitea_binary': '<i class="bi bi-file-earmark-binary"></i> Gitea Binary',
+                    'config_file': '<i class="bi bi-file-earmark-code"></i> Config File',
+                    'backup_dir': '<i class="bi bi-folder"></i> Backup Directory'
+                };
+
+                pathsHtml = '<div class="mt-2"><small><strong>Path verification:</strong></small><ul class="small mb-0 mt-1">';
+
+                for (const [key, pathData] of Object.entries(data.paths)) {
+                    const icon = pathData.exists && !pathData.message.includes('not')
+                        ? '<i class="bi bi-check-circle-fill text-success"></i>'
+                        : '<i class="bi bi-x-circle-fill text-danger"></i>';
+
+                    const label = pathLabels[key] || key;
+                    pathsHtml += `<li>${icon} ${label}: <code>${pathData.path}</code><br><small class="text-muted">${pathData.message}</small></li>`;
+                }
+
+                pathsHtml += '</ul></div>';
+            }
+
+            const statusColor = data.paths_ok ? 'success' : 'warning';
+            const statusIcon = data.paths_ok ? 'check-circle-fill' : 'exclamation-triangle-fill';
+
+            statusContainer.innerHTML = `
+                <p class="text-${statusColor} mb-0">
+                    <i class="bi bi-${statusIcon}"></i> <strong>ONLINE</strong>
+                    ${data.paths_verified ? (data.paths_ok ? ' - All paths OK' : ' - Path issues') : ''}
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+                ${pathsHtml}
+            `;
+
+            if (data.paths_ok) {
+                showAlert(`Gitea server ${giteaName} is online and all paths are OK!`, 'success');
+            } else {
+                showAlert(`Gitea server ${giteaName} is online, but some paths have issues: ${data.paths_message}`, 'warning');
+            }
+        } else {
+            statusContainer.innerHTML = `
+                <p class="text-danger mb-0">
+                    <i class="bi bi-x-circle-fill"></i> <strong>OFFLINE</strong>
+                    <br>
+                    <small>${data.message}</small>
+                </p>
+            `;
+            showAlert(`Gitea server ${giteaName} is offline`, 'warning');
+        }
+    } catch (error) {
+        statusContainer.innerHTML = `
+            <p class="text-danger mb-0">
+                <i class="bi bi-exclamation-triangle-fill"></i> <strong>ERROR</strong>
+                <br>
+                <small>Failed to check server status</small>
+            </p>
+        `;
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+async function wakeUpGiteaServer(giteaName) {
+    showAlert(`Sending Wake-on-LAN packet to Gitea server ${giteaName}...`, 'info');
+
+    try {
+        const response = await safeFetch(`/gitea/${giteaName}/wakeup`, {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            showAlert(data.message, 'success');
+
+            // Automatically check status after 5 seconds
+            setTimeout(() => {
+                showAlert(`Checking Gitea server ${giteaName} status...`, 'info');
+                checkGiteaServerStatus(giteaName);
+            }, 5000);
+        } else {
+            showAlert(`Error: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+// Global variables for modal
+let currentDescriptionType = '';
+let currentDescriptionName = '';
+
+function showDescriptionModal(type, name, currentDescription) {
+    currentDescriptionType = type;
+    currentDescriptionName = name;
+
+    // Set values in modal
+    document.getElementById('descriptionItemName').textContent = name;
+    document.getElementById('descriptionText').value = currentDescription || '';
+
+    // Show modal
+    const modal = new bootstrap.Modal(document.getElementById('descriptionModal'));
+    modal.show();
+}
+
+async function saveDescription() {
+    const description = document.getElementById('descriptionText').value;
+
+    try {
+        const response = await safeFetch('/config/update-description', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                type: currentDescriptionType,
+                name: currentDescriptionName,
+                description: description
+            })
+        });
+
+        const data = await response.json();
+
+        if (data.success) {
+            showAlert(`Description for ${currentDescriptionName} saved`, 'success');
+
+            // Close modal
+            const modal = bootstrap.Modal.getInstance(document.getElementById('descriptionModal'));
+            modal.hide();
+
+            // Reload page after a moment to show new description
+            setTimeout(() => location.reload(), 500);
+        } else {
+            showAlert(`Error saving description: ${data.message}`, 'danger');
+        }
+    } catch (error) {
+        showAlert(`Error: ${error.message}`, 'danger');
+    }
+}
+
+// Browser online/offline status tracking
+function updateOnlineStatus() {
+    const warning = document.getElementById('offlineWarning');
+    if (!navigator.onLine) {
+        // Show warning
+        warning.style.display = 'block';
+        warning.classList.add('show');
+        console.warn('Browser reports offline status');
+    } else {
+        // Hide warning
+        warning.classList.remove('show');
+        setTimeout(() => {
+            warning.style.display = 'none';
+        }, 150);
+    }
+}
+
+// Check status on page load
+window.addEventListener('load', updateOnlineStatus);
+
+// Track online/offline status changes
+window.addEventListener('online', () => {
+    console.log('Browser reports: ONLINE');
+    updateOnlineStatus();
+    showAlert('Connection restored', 'success');
+});
+
+window.addEventListener('offline', () => {
+    console.log('Browser reports: OFFLINE');
+    updateOnlineStatus();
+    showAlert('Application works locally - internet is not required', 'info');
+});
+</script>
+{% endblock %}

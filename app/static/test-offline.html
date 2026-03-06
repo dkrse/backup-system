@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Offline Test</title>
+    <link href="/static/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/bootstrap-icons.css">
+</head>
+<body>
+    <div class="container mt-5">
+        <h1>Test Offline Funkcionality</h1>
+
+        <div class="alert alert-info">
+            <h4>Diagnostika</h4>
+            <p id="onlineStatus">Kontrolujem stav...</p>
+            <p id="bootstrapStatus">Kontrolujem Bootstrap...</p>
+            <p id="fetchStatus">Kontrolujem fetch API...</p>
+        </div>
+
+        <button class="btn btn-primary" onclick="testModal()">
+            <i class="bi bi-search"></i> Test Modal
+        </button>
+
+        <button class="btn btn-success" onclick="testFetch()">
+            <i class="bi bi-cloud-download"></i> Test Fetch
+        </button>
+    </div>
+
+    <!-- Modal -->
+    <div class="modal fade" id="testModal" tabindex="-1">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">Test Modal</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    Modal funguje! Bootstrap je načítaný správne.
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/js/bootstrap.bundle.min.js"></script>
+    <script>
+        // Testovanie online/offline stavu
+        function updateOnlineStatus() {
+            const status = navigator.onLine ? 'ONLINE ✓' : 'OFFLINE ✗';
+            document.getElementById('onlineStatus').textContent = 'Internet: ' + status;
+        }
+
+        // Testovanie Bootstrap
+        function checkBootstrap() {
+            if (typeof bootstrap !== 'undefined') {
+                document.getElementById('bootstrapStatus').textContent = 'Bootstrap: Načítaný ✓';
+            } else {
+                document.getElementById('bootstrapStatus').textContent = 'Bootstrap: CHYBA ✗';
+            }
+        }
+
+        // Testovanie fetch API
+        async function testFetch() {
+            const statusEl = document.getElementById('fetchStatus');
+            statusEl.textContent = 'Fetch: Testujem...';
+
+            try {
+                const response = await fetch('/health');
+                const data = await response.json();
+                statusEl.textContent = 'Fetch: OK ✓ - ' + JSON.stringify(data);
+            } catch (error) {
+                statusEl.textContent = 'Fetch: CHYBA ✗ - ' + error.message;
+            }
+        }
+
+        // Testovanie modalu
+        function testModal() {
+            try {
+                const modal = new bootstrap.Modal(document.getElementById('testModal'));
+                modal.show();
+            } catch (error) {
+                alert('Chyba pri otváraní modalu: ' + error.message);
+            }
+        }
+
+        // Spustíme testy pri načítaní
+        window.addEventListener('load', () => {
+            updateOnlineStatus();
+            checkBootstrap();
+        });
+
+        // Sledujeme zmeny online/offline stavu
+        window.addEventListener('online', updateOnlineStatus);
+        window.addEventListener('offline', updateOnlineStatus);
+    </script>
+</body>
+</html>

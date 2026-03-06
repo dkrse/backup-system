@@ -1,0 +1,124 @@
+backup_server:
+  backup_dir: /backup_server/data_storage
+  host: SERVER_IP_ADDRESS
+  mac_address: SERVER_MAC_ADDRESS
+  password: SERVER_PASSWORD
+  port: 22
+  username: SERVICE_ACCOUNT
+
+databases:
+- database_name: notes_db
+  description: 'Database for personal notes'
+  enabled: true
+  host: DB_SERVER_IP
+  mac_address: DB_SERVER_MAC
+  name: notes-production
+  password: DATABASE_PASSWORD
+  port: 5432
+  selected_for_backup: true
+  ssh_host: SSH_IP_ADDRESS
+  ssh_password: SSH_PASSWORD
+  ssh_port: 22
+  ssh_username: SYSTEM_USER
+  type: postgresql
+  username: DB_ADMIN
+
+- database_name: citations_db
+  description: 'People citations and references database'
+  enabled: true
+  host: DB_SERVER_IP
+  mac_address: DB_SERVER_MAC
+  name: citations-production
+  password: DATABASE_PASSWORD
+  port: 5432
+  selected_for_backup: true
+  ssh_host: SSH_IP_ADDRESS
+  ssh_password: SSH_PASSWORD
+  ssh_port: 22
+  ssh_username: SYSTEM_USER
+  type: postgresql
+  username: DB_ADMIN
+
+- database_name: photos_db
+  description: 'Database for photo descriptions and metadata'
+  enabled: true
+  host: localhost
+  mac_address: null
+  name: photos-local
+  password: DATABASE_PASSWORD
+  port: 5432
+  selected_for_backup: true
+  ssh_host: null
+  ssh_password: null
+  ssh_port: 22
+  ssh_username: null
+  type: postgresql
+  username: DB_ADMIN
+
+file_backups:
+- backup_mode: sync
+  description: 'Main photo album - critical media'
+  enabled: true
+  mac_address: null
+  name: photoalbum-backup
+  selected_for_backup: true
+  source_path: /path/to/media/photoalbum
+  ssh_host: null
+  ssh_password: null
+  ssh_port: 22
+  ssh_username: null
+
+- backup_mode: sync
+  description: 'Document manager - PDF, DOCX, TXT, MD'
+  enabled: true
+  mac_address: null
+  name: documents-global-backup
+  selected_for_backup: true
+  source_path: /path/to/apps/document-manager/uploads
+  ssh_host: null
+  ssh_password: null
+  ssh_port: 22
+  ssh_username: null
+
+- backup_mode: sync
+  description: 'Screenshots from workstation'
+  enabled: true
+  mac_address: WORKSTATION_MAC
+  name: workstation-screenshots
+  selected_for_backup: true
+  source_path: /home/user/Pictures/Screenshots
+  ssh_host: WORKSTATION_IP
+  ssh_password: WORKSTATION_SSH_PASSWORD
+  ssh_port: 22
+  ssh_username: WORKSTATION_USER
+
+giteas:
+- backup_temp_dir: /tmp/gitea-backups
+  config_path: /etc/gitea/app.ini
+  description: 'Main home Git server for apps and documents'
+  enabled: true
+  gitea_path: /usr/local/bin/gitea
+  gitea_user: git
+  mac_address: GIT_SERVER_MAC
+  name: home-gitea
+  selected_for_backup: true
+  ssh_host: GIT_SERVER_IP
+  ssh_key_path: null
+  ssh_password: SSH_PASSWORD
+  ssh_port: 22
+  ssh_username: SYSTEM_USER
+  sudo_password: SUDO_PASSWORD
+
+- backup_temp_dir: /tmp/gitea-backups
+  config_path: /etc/gitea/app.ini
+  description: 'Work development Git server - important'
+  enabled: true
+  gitea_path: /usr/local/bin/gitea
+  gitea_user: git
+  mac_address: WORK_GIT_MAC
+  name: work-gitea
+  selected_for_backup: true
+  ssh_host: WORK_GIT_IP
+  ssh_key_path: null
+  ssh_password: WORK_SSH_PASSWORD
+  ssh_port: 22

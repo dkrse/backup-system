@@ -1,0 +1,2104 @@
+import paramiko
+import os
+import subprocess
+import logging
+import asyncio
+import re
+import json
+import platform
+from datetime import datetime
+from pathlib import Path
+from typing import List, Dict, Optional
+from app.models import BackupConfig, FileBackup, BackupResult
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('logs/backup.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# Globálne sledovanie bežiacich procesov pre možnosť zrušenia
+running_processes = {}
+
+
+class BackupManager:
+    def __init__(self, config: BackupConfig, progress_callback=None, task_id=None):
+        self.config = config
+        self.progress_callback = progress_callback
+        self.task_id = task_id
+
+    def _get_timestamp(self) -> str:
+        """Generuje timestamp pre názov zálohy"""
+        return datetime.now().strftime(self.config.settings.timestamp_format)
+
+    def _format_time(self, seconds: float) -> str:
+        """Formatuje čas v sekundách na ľudsky čitateľný formát"""
+        if seconds < 60:
+            return f"{int(seconds)}s"
+        elif seconds < 3600:
+            minutes = int(seconds / 60)
+            secs = int(seconds % 60)
+            return f"{minutes}m {secs}s"
+        else:
+            hours = int(seconds / 3600)
+            minutes = int((seconds % 3600) / 60)
+            return f"{hours}h {minutes}m"
+
+    def _format_speed(self, bytes_per_sec: float) -> str:
+        """Formatuje rýchlosť prenosu"""
+        if bytes_per_sec < 1024:
+            return f"{bytes_per_sec:.1f} B/s"
+        elif bytes_per_sec < 1024 * 1024:
+            return f"{bytes_per_sec / 1024:.1f} KB/s"
+        elif bytes_per_sec < 1024 * 1024 * 1024:
+            return f"{bytes_per_sec / (1024 * 1024):.1f} MB/s"
+        else:
+            return f"{bytes_per_sec / (1024 * 1024 * 1024):.1f} GB/s"
+
+    def _send_progress(self, progress: int, message: str, status: str = "running", **kwargs):
+        """Pošle progress update cez callback"""
+        if self.progress_callback and self.task_id:
+            try:
+                # Spustíme v novom event loop ak neexistuje
+                try:
+                    loop = asyncio.get_event_loop()
+                except RuntimeError:
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+
+                # Pošleme progress
+                loop.run_until_complete(
+                    self.progress_callback.send_progress(self.task_id, progress, message, status, **kwargs)
+                )
+            except Exception as e:
+                logger.warning(f"Chyba pri posielaní progress: {str(e)}")
+
+    def _create_ssh_client(self, host: str, port: int, username: str, password: str = None, key_path: str = None) -> paramiko.SSHClient:
+        """
+        Vytvorí SSH klienta s SSH kľúčom (preferované) alebo heslom
+
+        Args:
+            host: SSH server
+            port: SSH port
+            username: SSH používateľ
+            password: SSH heslo (neodporúčané, len pre backward compatibility)
+            key_path: Cesta k SSH private key (ODPORÚČANÉ!)
+        """
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+        try:
+            if key_path:
+                # Profesionálny prístup: SSH kľúč
+                logger.info(f"Pripájam sa na {host} s SSH kľúčom: {key_path}")
+
+                # Skúsime načítať kľúč (podporuje RSA, Ed25519, ECDSA)
+                key = None
+                for key_class in [paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey, paramiko.DSSKey]:
+                    try:
+                        key = key_class.from_private_key_file(key_path)
+                        logger.info(f"Načítal som {key_class.__name__} kľúč")
+                        break
+                    except:
+                        continue
+
+                if not key:
+                    raise ValueError(f"Nepodarilo sa načítať SSH kľúč z {key_path}")
+
+                client.connect(host, port=port, username=username, pkey=key, timeout=10)
+                logger.info(f"SSH pripojenie úspešné (kľúč)")
+            elif password:
+                # Fallback: heslo (neodporúčané)
+                logger.warning(f"Pripájam sa na {host} s heslom (neodporúčané, použite SSH kľúč!)")
+                client.connect(host, port=port, username=username, password=password, timeout=10)
+                logger.info(f"SSH pripojenie úspešné (heslo)")
+            else:
+                raise ValueError("Musíte poskytnúť ssh_key_path ALEBO ssh_password!")
+
+            return client
+        except Exception as e:
+            logger.error(f"Chyba pri pripájaní SSH k {host}: {str(e)}")
+            raise
+
+    def _get_latest_snapshot(self, backup_name: str) -> str:
+        """Nájde najnovší snapshot v zálohovacom adresári"""
+        try:
+            ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            remote_base = f"{self.config.backup_server.backup_dir}/files/{backup_name}"
+
+            # Zoznam všetkých snapshotov
+            stdin, stdout, stderr = ssh.exec_command(f"ls -1 {remote_base} 2>/dev/null | sort -r | head -n 1")
+            latest = stdout.read().decode().strip()
+            ssh.close()
+
+            if latest:
+                return f"{remote_base}/{latest}"
+            return None
+        except Exception as e:
+            logger.debug(f"Chyba pri hľadaní najnovšieho snapshotu: {e}")
+            return None
+
+    def _generate_backup_metadata(
+        self,
+        backup_type: str,
+        backup_name: str,
+        source_info: Dict,
+        destination_info: Dict,
+        statistics: Dict,
+        additional_info: Optional[Dict] = None
+    ) -> Dict:
+        """Generuje metadata pre zálohu v JSON formáte"""
+
+        timestamp = datetime.now()
+
+        metadata = {
+            "backup_id": f"{backup_name}_{timestamp.strftime('%Y%m%d_%H%M%S')}",
+            "created_at": timestamp.isoformat(),
+            "backup_type": backup_type,
+
+            "source": source_info,
+            "destination": destination_info,
+            "statistics": statistics,
+
+            "system": {
+                "backup_tool_version": "1.0.0",
+                "python_version": platform.python_version(),
+                "platform": platform.system()
+            }
+        }
+
+        # Pridaj dodatočné informácie ak existujú
+        if additional_info:
+            metadata.update(additional_info)
+
+        return metadata
+
+    def _generate_backup_info_text(self, metadata: Dict) -> str:
+        """Generuje human-readable .info súbor"""
+
+        info_lines = [
+            "# Metadata zálohy",
+            "# Poznámka: Cieľový adresár obsahuje navyše .backup-info/ s metadátami (+3 items)",
+            "",
+            "[backup]",
+            f"created_at={metadata['created_at']}",
+            f"backup_type={metadata['backup_type']}",
+            f"backup_id={metadata['backup_id']}",
+            ""
+        ]
+
+        # Source info
+        info_lines.append("[source]")
+        for key, value in metadata['source'].items():
+            info_lines.append(f"{key}={value}")
+        info_lines.append("")
+
+        # Destination info
+        info_lines.append("[destination]")
+        for key, value in metadata['destination'].items():
+            info_lines.append(f"{key}={value}")
+        info_lines.append("")
+
+        # Statistics
+        info_lines.append("[statistics]")
+        for key, value in metadata['statistics'].items():
+            info_lines.append(f"{key}={value}")
+        info_lines.append("")
+
+        # System info
+        info_lines.append("[system]")
+        for key, value in metadata['system'].items():
+            info_lines.append(f"{key}={value}")
+        info_lines.append("")
+
+        # Additional sections
+        for key, value in metadata.items():
+            if key not in ['backup_id', 'created_at', 'backup_type', 'source', 'destination', 'statistics', 'system']:
+                if isinstance(value, dict):
+                    info_lines.append(f"[{key}]")
+                    for k, v in value.items():
+                        info_lines.append(f"{k}={v}")
+                    info_lines.append("")
+
+        return "\n".join(info_lines)
+
+    def _save_metadata_to_backup_server(
+        self,
+        metadata: Dict,
+        remote_base_dir: str,
+        filename_prefix: str
+    ):
+        """Uloží metadata súbory na backup server do .backup-info adresára"""
+        try:
+            # Vytvoríme dočasné lokálne súbory
+            temp_dir = Path("backups/temp")
+            temp_dir.mkdir(parents=True, exist_ok=True)
+
+            json_file = temp_dir / f"{filename_prefix}.backup.json"
+            info_file = temp_dir / f"{filename_prefix}.backup.info"
+
+            # Zapíšeme JSON
+            with open(json_file, 'w', encoding='utf-8') as f:
+                json.dump(metadata, f, indent=2, ensure_ascii=False)
+
+            # Zapíšeme INFO
+            with open(info_file, 'w', encoding='utf-8') as f:
+                f.write(self._generate_backup_info_text(metadata))
+
+            # Uploadneme na backup server
+            ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            sftp = ssh.open_sftp()
+
+            # Vytvoríme .backup-info adresár ak neexistuje
+            metadata_dir = f"{remote_base_dir}/.backup-info"
+            try:
+                sftp.stat(metadata_dir)
+            except FileNotFoundError:
+                sftp.mkdir(metadata_dir)
+                logger.info(f"Vytvorený metadata adresár: {metadata_dir}")
+
+            # Upload JSON do .backup-info adresára
+            remote_json = f"{metadata_dir}/{filename_prefix}.backup.json"
+            sftp.put(str(json_file), remote_json)
+            logger.info(f"Metadata JSON uložené: {remote_json}")
+
+            # Upload INFO do .backup-info adresára
+            remote_info = f"{metadata_dir}/{filename_prefix}.backup.info"
+            sftp.put(str(info_file), remote_info)
+            logger.info(f"Metadata INFO uložené: {remote_info}")
+
+            sftp.close()
+            ssh.close()
+
+            # Vyčistíme dočasné súbory
+            json_file.unlink()
+            info_file.unlink()
+
+        except Exception as e:
+            logger.warning(f"Nepodarilo sa uložiť metadata: {e}")
+
+    def backup_files(self, file_backup: FileBackup) -> BackupResult:
+        """Zálohuje súbory cez rsync (sync alebo incremental režim)"""
+        mode_desc = "inkrementálne zálohovanie" if file_backup.backup_mode == "incremental" else "synchronizáciu"
+        logger.info(f"Začínam {mode_desc} súborov: {file_backup.name} (režim: {file_backup.backup_mode})")
+
+        # Zachytíme začiatočný čas pre metadata
+        start_time = datetime.now()
+        snapshot_timestamp = None
+
+        try:
+            is_remote = file_backup.ssh_host is not None
+            backup_host = f"{self.config.backup_server.username}@{self.config.backup_server.host}"
+
+            # Určíme cieľový adresár podľa režimu
+            if file_backup.backup_mode == "incremental":
+                # Incremental: vytvoríme snapshot s timestampom
+                timestamp = self._get_timestamp()
+                snapshot_timestamp = timestamp  # Uložíme pre metadata
+                remote_dir = f"{self.config.backup_server.backup_dir}/files/{file_backup.name}/{timestamp}/"
+            else:
+                # Sync: jeden adresár (prepíše staré súbory)
+                remote_dir = f"{self.config.backup_server.backup_dir}/files/{file_backup.name}/"
+
+            # Vytvoríme SSH pripojenie aby sme vytvorili vzdialený adresár
+            ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            # Vytvoríme vzdialený adresár ak neexistuje
+            stdin, stdout, stderr = ssh.exec_command(f"mkdir -p {remote_dir}")
+            stdout.channel.recv_exit_status()
+            ssh.close()
+
+            if is_remote:
+                # VZDIALENÉ súbory: musíme spustiť rsync NA zdrojovom serveri
+                # ktorý potom kopíruje na backup server (rsync nepodporuje remote-to-remote)
+                logger.info(f"Zálohovanie vzdialených súborov z {file_backup.ssh_host}:{file_backup.source_path}")
+
+                # Pripojíme sa SSH na zdrojový server
+                source_ssh = self._create_ssh_client(
+                    file_backup.ssh_host,
+                    file_backup.ssh_port,
+                    file_backup.ssh_username,
+                    file_backup.ssh_password
+                )
+
+                # Zostavíme rsync parametre podľa režimu
+                if file_backup.backup_mode == "incremental":
+                    # Incremental: použijeme --link-dest na najnovší snapshot
+                    latest_snapshot = self._get_latest_snapshot(file_backup.name)
+                    if latest_snapshot:
+                        link_dest_option = f"--link-dest='{latest_snapshot}'"
+                        logger.info(f"Incremental backup s odkazom na: {latest_snapshot}")
+                    else:
+                        link_dest_option = ""
+                        logger.info("Prvý incremental snapshot (žiadny predchádzajúci)")
+                    rsync_update_option = ""
+                else:
+                    # Sync: použijeme --update (prepíše staršie súbory)
+                    link_dest_option = ""
+                    rsync_update_option = "--update"
+
+                # Vytvoríme rsync príkaz, ktorý sa spustí NA zdrojovom serveri
+                # Ten skopíruje lokálne súbory (z pohľadu source servera) na backup server
+                # Používame úplné cesty pre non-interaktívne SSH
+                # --rsync-path pre FreeBSD kde je rsync v /usr/local/bin/
+                remote_rsync_cmd = (
+                    f"/usr/bin/sshpass -p '{self.config.backup_server.password}' "
+                    f"/usr/bin/rsync -a {rsync_update_option} {link_dest_option} --info=progress2 --stats "
+                    f"--rsync-path='/usr/local/bin/rsync' "
+                    f"-e '/usr/bin/ssh -p {self.config.backup_server.port} -o StrictHostKeyChecking=no' "
+                    f"'{file_backup.source_path}/' "
+                    f"'{backup_host}:{remote_dir}'"
+                )
+
+                logger.info(f"Spúšťam rsync na {file_backup.ssh_host}")
+
+                # Spustíme rsync príkaz na vzdialenom source serveri
+                stdin, stdout, stderr = source_ssh.exec_command(remote_rsync_cmd, timeout=3600)
+
+                # Čítame výstup real-time
+                stats_output = ""
+                start_time = datetime.now()
+                last_progress_update = 0
+                current_speed = ""
+
+                # Čítame riadok po riadku pre progress updates
+                while True:
+                    line = stdout.readline()
+                    if not line:
+                        break
+
+                    stats_output += line
+
+                    # Parsujeme rsync --info=progress2 output
+                    if re.search(r'\d+%', line):
+                        elapsed = (datetime.now() - start_time).total_seconds()
+
+                        # Posielame progress max každých 3 sekundy
+                        if elapsed - last_progress_update >= 3.0:
+                            last_progress_update = elapsed
+
+                            try:
+                                match = re.search(r'(\d+)%', line)
+                                if match:
+                                    rsync_pct = int(match.group(1))
+                                    progress_pct = min(10 + int(rsync_pct * 0.85), 95)
+
+                                    speed_match = re.search(r'([\d.]+[KMG]B/s)', line)
+                                    if speed_match:
+                                        current_speed = speed_match.group(1)
+
+                                    elapsed_str = self._format_time(elapsed)
+
+                                    self._send_progress(
+                                        progress_pct,
+                                        f"Kopírujem súbory...",
+                                        "running",
+                                        elapsed=elapsed_str,
+                                        speed=current_speed if current_speed else None
+                                    )
+                            except Exception as e:
+                                logger.debug(f"Chyba pri parsovaní progress: {e}")
+
+                # Počkáme na dokončenie
+                exit_status = stdout.channel.recv_exit_status()
+                stderr_text = stderr.read().decode()
+
+                source_ssh.close()
+
+                if exit_status != 0:
+                    error_msg = stderr_text if stderr_text else stats_output
+                    raise Exception(f"rsync zlyhal na vzdialenom serveri: {error_msg}")
+            else:
+                # LOKÁLNE súbory: kopírujeme z lokálneho disku na backup server
+                source_path = Path(file_backup.source_path)
+                if not source_path.exists():
+                    error_msg = (
+                        f"Lokálna cesta neexistuje: {source_path}\n"
+                        f"POZNÁMKA: Ak aplikácia beží v Dockeri, skontrolujte že cesta je namapovaná v docker-compose.yml volumes. "
+                        f"Príklad: - {source_path}:{source_path}:ro"
+                    )
+                    raise FileNotFoundError(error_msg)
+
+                logger.info(f"Zálohovanie lokálnych súborov z {source_path}")
+
+                # Zostavíme rsync parametre podľa režimu
+                if file_backup.backup_mode == "incremental":
+                    # Incremental: použijeme --link-dest na najnovší snapshot
+                    latest_snapshot = self._get_latest_snapshot(file_backup.name)
+                    if latest_snapshot:
+                        link_dest_option = f"--link-dest='{latest_snapshot}'"
+                        logger.info(f"Incremental backup s odkazom na: {latest_snapshot}")
+                    else:
+                        link_dest_option = ""
+                        logger.info("Prvý incremental snapshot (žiadny predchádzajúci)")
+                    rsync_update_option = ""
+                else:
+                    # Sync: použijeme --update (prepíše staršie súbory)
+                    link_dest_option = ""
+                    rsync_update_option = "--update"
+
+                # rsync príkaz s nasledujúcimi parametrami:
+                # -a : archívny režim (zachová permissions, timestamps, atď.)
+                # --update : (sync režim) kopíruje len súbory novšie ako tie na cieli
+                # --link-dest : (incremental režim) hardlinky na nezmenené súbory
+                # --info=progress2 : celkový progress (nie per-file)
+                # --stats : zobrazuje statistiky
+                # ionice -c3 : idle I/O priorita (nezaťaží disk)
+                # nice -n 19 : najnižšia CPU priorita
+                rsync_cmd = (
+                    f"ionice -c3 nice -n 19 rsync -a {rsync_update_option} {link_dest_option} --info=progress2 --stats "
+                    f"-e 'ssh -p {self.config.backup_server.port} -o StrictHostKeyChecking=no' "
+                    f"'{source_path}/' "
+                    f"'{backup_host}:{remote_dir}'"
+                )
+
+                # Použijeme sshpass pre backup server heslo
+                rsync_with_pass = (
+                    f"sshpass -p '{self.config.backup_server.password}' "
+                    f"{rsync_cmd}"
+                )
+
+                logger.info(f"Spúšťam rsync: {file_backup.name}")
+
+                # Používame Popen pre real-time output
+                process = subprocess.Popen(
+                    rsync_with_pass,
+                    shell=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1
+                )
+
+                # Uložíme process pre možnosť zrušenia
+                if self.task_id:
+                    running_processes[self.task_id] = process
+
+                stats_output = ""
+                last_progress_update = 0
+                bytes_transferred = 0
+                total_bytes = 0
+                current_speed = ""
+
+                # Čítame výstup real-time
+                for line in iter(process.stdout.readline, ''):
+                    if not line:
+                        break
+
+                    stats_output += line
+
+                    # Parsujeme rsync --info=progress2 output
+                    # Formát: "     123,456,789  45%  123.45MB/s    0:00:12"
+                    if re.search(r'\d+%', line):
+                        elapsed = (datetime.now() - start_time).total_seconds()
+
+                        # Posielame progress max každých 3 sekundy
+                        if elapsed - last_progress_update >= 3.0:
+                            last_progress_update = elapsed
+
+                            try:
+                                # Parsujeme progress line
+                                match = re.search(r'(\d+)%', line)
+                                if match:
+                                    rsync_pct = int(match.group(1))
+                                    progress_pct = min(10 + int(rsync_pct * 0.85), 95)
+
+                                    # Parsujeme rýchlosť ak je
+                                    speed_match = re.search(r'([\d.]+[KMG]B/s)', line)
+                                    if speed_match:
+                                        current_speed = speed_match.group(1)
+
+                                    elapsed_str = self._format_time(elapsed)
+
+                                    self._send_progress(
+                                        progress_pct,
+                                        f"Kopírujem súbory...",
+                                        "running",
+                                        elapsed=elapsed_str,
+                                        speed=current_speed if current_speed else None
+                                    )
+                            except Exception as e:
+                                logger.debug(f"Chyba pri parsovaní progress: {e}")
+
+                process.wait()
+
+                # Odstránime z running_processes
+                if self.task_id and self.task_id in running_processes:
+                    del running_processes[self.task_id]
+
+                # Prečítame stderr
+                stderr = process.stderr.read()
+
+                if process.returncode != 0:
+                    error_msg = stderr if stderr else stats_output
+                    raise Exception(f"rsync zlyhal: {error_msg}")
+
+                # Parsujeme výstup rsync pre štatistiky
+
+            # Hľadáme informácie o prenose
+            transferred_files = 0
+            total_size = 0
+            files_created = 0
+            files_deleted = 0
+            total_files_in_backup = 0
+
+            logger.debug(f"Parsovanie rsync výstupu pre {file_backup.name}")
+            for line in stats_output.split('\n'):
+                # Skúšame rôzne formáty pre počet súborov
+                if 'Number of files transferred:' in line or 'Number of regular files transferred:' in line:
+                    try:
+                        transferred_files = int(line.split(':')[1].strip().split()[0])
+                        logger.debug(f"Našiel transferred_files: {transferred_files}")
+                    except Exception as e:
+                        logger.warning(f"Chyba pri parsovaní transferred_files: {e}, line: {line}")
+                # Počet vytvorených súborov
+                elif 'Number of created files:' in line:
+                    try:
+                        files_created = int(line.split(':')[1].strip().split()[0])
+                        logger.debug(f"Našiel created files: {files_created}")
+                    except Exception as e:
+                        logger.debug(f"Chyba pri parsovaní created files: {e}")
+                # Celkový počet súborov - parsujeme len regular files (nie directories)
+                elif 'Number of files:' in line and 'reg:' in line:
+                    try:
+                        # Formát: "Number of files: 36,538 (reg: 36,498, dir: 36)"
+                        # Chceme len regular files, nie celkový počet (ktorý zahŕňa aj directories)
+                        match = re.search(r'reg:\s*([\d,]+)', line)
+                        if match:
+                            # Odstránime čiarky z čísla
+                            total_files_in_backup = int(match.group(1).replace(',', ''))
+                            logger.debug(f"Našiel regular files: {total_files_in_backup} z riadku: {line}")
+                    except Exception as e:
+                        logger.debug(f"Chyba pri parsovaní total files: {e}")
+                # Veľkosť prenesených dát
+                elif 'Total transferred file size:' in line:
+                    try:
+                        size_str = line.split(':')[1].strip().split()[0]
+                        # Rsync používa bodku ako oddeľovač tisícov (napr. "404.650" = 404650 bytes)
+                        total_size = int(size_str.replace(',', '').replace('.', ''))
+                        logger.debug(f"Našiel total_size: {total_size} bytes")
+                    except Exception as e:
+                        logger.warning(f"Chyba pri parsovaní total_size: {e}, line: {line}")
+                # Alternatívne parsovanie pre iné formáty rsync
+                elif 'sent' in line and 'bytes' in line and 'received' in line:
+                    try:
+                        # Formát: "sent 1234 bytes  received 5678 bytes  ..."
+                        parts = line.split()
+                        sent_idx = parts.index('sent')
+                        sent_bytes = int(parts[sent_idx + 1].replace(',', ''))
+                        if total_size == 0:  # Použijeme len ak sme ešte nenašli total_size
+                            total_size = sent_bytes
+                            logger.debug(f"Alternatívne parsovanie - sent bytes: {sent_bytes}")
+                    except Exception as e:
+                        logger.debug(f"Chyba pri alternatívnom parsovaní: {e}")
+
+            # Ak sme nenašli počet prenesených súborov zo stats, použijeme počet vytvorených súborov
+            if transferred_files == 0 and files_created > 0:
+                transferred_files = files_created
+                logger.debug(f"Použil created files: {transferred_files}")
+
+            total_info = f", celkom {total_files_in_backup} súborov" if total_files_in_backup > 0 else ""
+            logger.info(f"Zálohovanie súborov {file_backup.name} dokončené: {backup_host}:{remote_dir}, {transferred_files} nových/zmenených{total_info}, {total_size} bytes")
+            logger.info(f"Poznámka: Cieľ obsahuje navyše .backup-info/ adresár s metadátami (2 súbory + 1 adresár)")
+
+            # Vypočítame trvanie
+            end_time = datetime.now()
+            duration = (end_time - start_time).total_seconds()
+
+            # Správa podľa režimu
+            if file_backup.backup_mode == "incremental":
+                message = f"Úspešne vytvorený incremental snapshot: {backup_host}:{remote_dir}"
+            else:
+                message = f"Úspešne synchronizované do {backup_host}:{remote_dir}"
+
+            if transferred_files > 0:
+                message += f" ({transferred_files} nových/zmenených súborov)"
+
+            # Generujeme metadata
+            try:
+                source_info = {
+                    "host": file_backup.ssh_host if is_remote else "localhost",
+                    "path": file_backup.source_path,
+                    "is_remote": is_remote
+                }
+                if is_remote:
+                    source_info["ssh_user"] = file_backup.ssh_username
+
+                destination_info = {
+                    "server": self.config.backup_server.host,
+                    "path": remote_dir
+                }
+
+                statistics = {
+                    "total_files": total_files_in_backup,
+                    "total_size_bytes": total_size,
+                    "transferred_bytes": total_size,
+                    "duration_seconds": round(duration, 2),
+                    "start_time": start_time.isoformat(),
+                    "end_time": end_time.isoformat(),
+                    "note": "Cieľový adresár obsahuje navyše .backup-info/ adresár s metadátami (+3 items)"
+                }
+
+                # Pridáme files_count len ak sme niečo preniesli
+                if transferred_files > 0:
+                    statistics["files_count"] = transferred_files
+
+                additional_info = {}
+                if file_backup.backup_mode == "incremental":
+                    additional_info["incremental"] = {
+                        "snapshot": snapshot_timestamp,
+                        "backup_mode": "incremental"
+                    }
+                    # Nájdeme predchádzajúci snapshot
+                    previous = self._get_latest_snapshot(file_backup.name)
+                    if previous and snapshot_timestamp:
+                        # Extrahujeme len timestamp z cesty
+                        prev_timestamp = previous.split('/')[-1]
+                        if prev_timestamp != snapshot_timestamp:
+                            additional_info["incremental"]["previous_snapshot"] = prev_timestamp
+                            additional_info["incremental"]["is_first_snapshot"] = False
+                        else:
+                            additional_info["incremental"]["is_first_snapshot"] = True
+                    else:
+                        additional_info["incremental"]["is_first_snapshot"] = True
+                else:
+                    additional_info["sync"] = {
+                        "backup_mode": "sync"
+                    }
+
+                metadata = self._generate_backup_metadata(
+                    backup_type="files",
+                    backup_name=file_backup.name,
+                    source_info=source_info,
+                    destination_info=destination_info,
+                    statistics=statistics,
+                    additional_info=additional_info
+                )
+
+                # Uložíme metadata na backup server do .backup-info adresára
+                # Pre oba režimy používame base directory (bez timestampu)
+                metadata_base_dir = f"{self.config.backup_server.backup_dir}/files/{file_backup.name}"
+
+                # Názov súboru vždy obsahuje timestamp
+                if file_backup.backup_mode == "incremental":
+                    # Pre incremental: používame snapshot timestamp
+                    filename_prefix = f"{file_backup.name}_{snapshot_timestamp}"
+                else:
+                    # Pre sync: používame aktuálny timestamp
+                    filename_prefix = f"{file_backup.name}_{end_time.strftime('%Y%m%d_%H%M%S')}"
+
+                self._save_metadata_to_backup_server(metadata, metadata_base_dir, filename_prefix)
+
+            except Exception as meta_error:
+                logger.warning(f"Nepodarilo sa uložiť metadata pre {file_backup.name}: {meta_error}")
+
+            return BackupResult(
+                success=True,
+                backup_type="files",
+                name=file_backup.name,
+                timestamp=datetime.now(),
+                message=message,
+                log=f"Režim: {file_backup.backup_mode}, Prenesené súbory: {transferred_files}, Veľkosť: {total_size} bytes",
+                bytes_transferred=total_size
+            )
+
+        except Exception as e:
+            logger.error(f"Chyba pri zálohovaní súborov {file_backup.name}: {str(e)}")
+            return BackupResult(
+                success=False,
+                backup_type="files",
+                name=file_backup.name,
+                timestamp=datetime.now(),
+                message=f"Chyba: {str(e)}"
+            )
+
+    def backup_database(self, database) -> BackupResult:
+        """Zálohuje PostgreSQL databázu"""
+        timestamp = self._get_timestamp()
+        backup_name = f"{database.database_name}_{timestamp}.sql"
+
+        logger.info(f"Začínam zálohovanie databázy: {database.name} ({database.database_name})")
+        self._send_progress(5, f"Vytváranie dumpu databázy {database.database_name}")
+
+        # Zachytíme začiatočný čas pre metadata
+        start_time = datetime.now()
+
+        try:
+            is_local = database.ssh_host is None or database.ssh_host in ["localhost", "127.0.0.1"]
+
+            if is_local:
+                # LOKÁLNA databáza - spustíme pg_dump priamo
+                logger.info(f"Zálohovanie lokálnej databázy {database.host}:{database.port}/{database.database_name}")
+
+                local_backup_dir = Path("backups")
+                local_backup_dir.mkdir(exist_ok=True)
+
+                if self.config.settings.compression:
+                    backup_name = f"{database.database_name}_{timestamp}.sql.gz"
+                    local_dump = local_backup_dir / backup_name
+                    dump_cmd = (
+                        f"PGPASSWORD='{database.password}' "
+                        f"pg_dump -h {database.host} "
+                        f"-p {database.port} "
+                        f"-U {database.username} "
+                        f"-d {database.database_name} "
+                        f"| gzip > {local_dump}"
+                    )
+                else:
+                    local_dump = local_backup_dir / backup_name
+                    dump_cmd = (
+                        f"PGPASSWORD='{database.password}' "
+                        f"pg_dump -h {database.host} "
+                        f"-p {database.port} "
+                        f"-U {database.username} "
+                        f"-d {database.database_name} "
+                        f"> {local_dump}"
+                    )
+
+                self._send_progress(20, "Spúšťam pg_dump")
+
+                # Spustíme pg_dump lokálne
+                result = subprocess.run(
+                    dump_cmd,
+                    shell=True,
+                    capture_output=True,
+                    text=True
+                )
+
+                if result.returncode != 0:
+                    raise Exception(f"pg_dump zlyhal: {result.stderr}")
+
+                self._send_progress(50, f"Dump vytvorený ({local_dump.stat().st_size} bytes)")
+
+            else:
+                # VZDIALENÁ databáza - existujúci kód cez SSH
+                logger.info(f"Zálohovanie vzdialenej databázy cez SSH: {database.ssh_host}")
+
+                # Pripojíme sa na server s databázou cez SSH
+                db_ssh = self._create_ssh_client(
+                    database.ssh_host,
+                    database.ssh_port,
+                    database.ssh_username,
+                    database.ssh_password
+                )
+
+                # Spustíme pg_dump na vzdialenom serveri
+                dump_cmd = (
+                    f"PGPASSWORD='{database.password}' "
+                    f"pg_dump -h {database.host} "
+                    f"-p {database.port} "
+                    f"-U {database.username} "
+                    f"-d {database.database_name} "
+                )
+
+                if self.config.settings.compression:
+                    backup_name = f"{database.database_name}_{timestamp}.sql.gz"
+                    dump_cmd += f"| gzip > /tmp/{backup_name}"
+                else:
+                    dump_cmd += f"> /tmp/{backup_name}"
+
+                self._send_progress(20, "Spúšťam pg_dump na vzdialenom serveri")
+
+                stdin, stdout, stderr = db_ssh.exec_command(dump_cmd)
+                exit_status = stdout.channel.recv_exit_status()
+
+                if exit_status != 0:
+                    error = stderr.read().decode()
+                    raise Exception(f"pg_dump zlyhal: {error}")
+
+                self._send_progress(50, "Dump vytvorený na vzdialenom serveri")
+
+            # Pre vzdialenú DB: stiahneme dump zo servera s databázou
+            if not is_local:
+                self._send_progress(55, "Sťahujem dump z DB servera")
+                sftp_db = db_ssh.open_sftp()
+                local_backup_dir = Path("backups")
+                local_backup_dir.mkdir(exist_ok=True)
+                local_dump = local_backup_dir / backup_name
+
+                sftp_db.get(f"/tmp/{backup_name}", str(local_dump))
+                self._send_progress(65, f"Dump stiahnutý ({local_dump.stat().st_size} bytes)")
+
+                # Odstránime dump zo servera s databázou
+                sftp_db.remove(f"/tmp/{backup_name}")
+                sftp_db.close()
+                db_ssh.close()
+
+            # Uploadujeme na zálohovací server
+            self._send_progress(70, "Pripájam sa na zálohovací server")
+            backup_ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            sftp_backup = backup_ssh.open_sftp()
+
+            # Vytvoríme vzdialený adresár
+            remote_dir = f"{self.config.backup_server.backup_dir}/database/{database.name}"
+            try:
+                sftp_backup.stat(remote_dir)
+            except:
+                stdin, stdout, stderr = backup_ssh.exec_command(f"mkdir -p {remote_dir}")
+                stdout.channel.recv_exit_status()
+
+            remote_path = f"{remote_dir}/{backup_name}"
+            self._send_progress(75, f"Kopírujem dump na zálohovací server")
+
+            # Získame veľkosť súboru pred uploadom
+            file_size = local_dump.stat().st_size
+
+            sftp_backup.put(str(local_dump), remote_path)
+            self._send_progress(95, f"Dump skopírovaný ({file_size} bytes)")
+
+            sftp_backup.close()
+            backup_ssh.close()
+
+            logger.info(f"Zálohovanie databázy {database.name} dokončené: {remote_path}")
+
+            # Vypočítame trvanie
+            end_time = datetime.now()
+            duration = (end_time - start_time).total_seconds()
+
+            # Odstránime lokálny dump (presunúť do finally bloku)
+            # local_dump.unlink() - presunúť nižšie
+
+            # Generujeme metadata
+            try:
+                source_info = {
+                    "host": database.ssh_host if not is_local else "localhost",
+                    "database_name": database.database_name,
+                    "database_type": database.type,
+                    "database_host": database.host,
+                    "database_port": database.port,
+                    "is_remote": not is_local
+                }
+
+                destination_info = {
+                    "server": self.config.backup_server.host,
+                    "path": remote_path,
+                    "directory": remote_dir
+                }
+
+                statistics = {
+                    "file_size_bytes": file_size,
+                    "transferred_bytes": file_size,
+                    "duration_seconds": round(duration, 2),
+                    "start_time": start_time.isoformat(),
+                    "end_time": end_time.isoformat()
+                }
+
+                additional_info = {
+                    "database": {
+                        "compression": self.config.settings.compression,
+                        "backup_file": backup_name,
+                        "pg_dump_version": "pg_dump"
+                    }
+                }
+
+                metadata = self._generate_backup_metadata(
+                    backup_type="database",
+                    backup_name=database.name,
+                    source_info=source_info,
+                    destination_info=destination_info,
+                    statistics=statistics,
+                    additional_info=additional_info
+                )
+
+                # Uložíme metadata na backup server do .backup-info adresára
+                # Pre databázy: používame base directory (database/name)
+                metadata_base_dir = f"{self.config.backup_server.backup_dir}/database/{database.name}"
+
+                # Názov súboru obsahuje database_name a timestamp
+                filename_prefix = f"{database.database_name}_{timestamp}"
+
+                self._save_metadata_to_backup_server(metadata, metadata_base_dir, filename_prefix)
+
+            except Exception as meta_error:
+                logger.warning(f"Nepodarilo sa uložiť metadata pre databázu {database.name}: {meta_error}")
+
+            return BackupResult(
+                success=True,
+                backup_type="database",
+                name=database.name,
+                timestamp=datetime.now(),
+                message=f"Úspešne zálohované do {remote_path}",
+                log=f"Dump: {backup_name}, Veľkosť: {file_size} bytes",
+                bytes_transferred=file_size
+            )
+
+        except Exception as e:
+            logger.error(f"Chyba pri zálohovaní databázy {database.name}: {str(e)}")
+            return BackupResult(
+                success=False,
+                backup_type="database",
+                name=database.name,
+                timestamp=datetime.now(),
+                message=f"Chyba: {str(e)}"
+            )
+        finally:
+            # Vždy odstránime lokálny dump (aj pri chybe)
+            try:
+                if 'local_dump' in locals() and local_dump.exists():
+                    local_dump.unlink()
+                    logger.debug(f"Lokálny dump vymazaný: {local_dump}")
+            except Exception as cleanup_error:
+                logger.warning(f"Nepodarilo sa vymazať lokálny dump {local_dump}: {cleanup_error}")
+
+    def backup_gitea(self, gitea):
+        """Zálohuje Gitea pomocou gitea dump"""
+        try:
+            self._send_progress(5, f"Pripojujem sa na Gitea server {gitea.ssh_host}")
+
+            # SSH pripojenie na Gitea server
+            ssh = self._create_ssh_client(
+                gitea.ssh_host,
+                gitea.ssh_port,
+                gitea.ssh_username,
+                gitea.ssh_password
+            )
+
+            logger.info(f"Zálohovanie Gitea {gitea.name} z {gitea.ssh_host}")
+
+            # Vytvorenie dočasného adresára
+            self._send_progress(10, "Vytváram dočasný adresár")
+            stdin, stdout, stderr = ssh.exec_command(f"mkdir -p {gitea.backup_temp_dir}")
+            stdout.channel.recv_exit_status()
+
+            # Spustenie gitea dump
+            self._send_progress(15, "Spúšťam gitea dump (môže trvať niekoľko minút)")
+
+            # Pripravíme sudo príkaz s heslom ak je potrebné
+            if gitea.sudo_password:
+                dump_cmd = (
+                    f"cd {gitea.backup_temp_dir} && "
+                    f"echo '{gitea.sudo_password}' | sudo -S -u {gitea.gitea_user} {gitea.gitea_path} dump -c {gitea.config_path}"
+                )
+            else:
+                dump_cmd = (
+                    f"cd {gitea.backup_temp_dir} && "
+                    f"sudo -u {gitea.gitea_user} {gitea.gitea_path} dump -c {gitea.config_path}"
+                )
+
+            logger.info(f"Spúšťam gitea dump")
+            stdin, stdout, stderr = ssh.exec_command(dump_cmd, timeout=3600)
+
+            # Čítame výstup
+            start_time = datetime.now()
+            for line in iter(stdout.readline, ''):
+                if not line:
+                    break
+                logger.debug(f"Gitea dump: {line.rstrip()}")
+
+                # Update progress každých 10 sekúnd
+                elapsed = (datetime.now() - start_time).total_seconds()
+                if elapsed > 0 and int(elapsed) % 10 == 0:
+                    elapsed_str = self._format_time(elapsed)
+                    self._send_progress(
+                        min(20 + int(elapsed / 10), 70),
+                        f"Gitea dump beží... ({elapsed_str})",
+                        "running",
+                        elapsed=elapsed_str
+                    )
+
+            exit_status = stdout.channel.recv_exit_status()
+            stderr_text = stderr.read().decode()
+
+            if exit_status != 0:
+                raise Exception(f"gitea dump zlyhal: {stderr_text}")
+
+            self._send_progress(75, "Gitea dump dokončený, hľadám ZIP súbor")
+
+            # Nájdenie vytvor eného ZIP súboru
+            stdin, stdout, stderr = ssh.exec_command(
+                f"ls -t {gitea.backup_temp_dir}/gitea-dump-*.zip | head -1"
+            )
+            zip_path = stdout.read().decode().strip()
+
+            if not zip_path:
+                raise Exception("Gitea dump ZIP súbor nebol vytvorený")
+
+            logger.info(f"Našiel Gitea dump: {zip_path}")
+
+            # Veľkosť ZIP súboru
+            stdin, stdout, stderr = ssh.exec_command(f"stat -f%z {zip_path} 2>/dev/null || stat -c%s {zip_path}")
+            file_size = int(stdout.read().decode().strip())
+
+            logger.info(f"Veľkosť Gitea dump: {file_size} bytes")
+
+            # Stiahnutie ZIP súboru
+            self._send_progress(80, f"Sťahujem Gitea dump ({file_size} bytes)")
+
+            sftp = ssh.open_sftp()
+            local_zip = Path("backups/temp") / Path(zip_path).name
+            local_zip.parent.mkdir(parents=True, exist_ok=True)
+
+            sftp.get(zip_path, str(local_zip))
+            sftp.close()
+
+            logger.info(f"Gitea dump stiahnutý: {local_zip}")
+
+            # Upload na backup server
+            self._send_progress(85, "Kopírujem na zálohovací server")
+
+            backup_ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            # Adresár pre Gitea backupy
+            remote_dir = f"{self.config.backup_server.backup_dir}/gitea/{gitea.name}"
+            sftp_backup = backup_ssh.open_sftp()
+
+            try:
+                sftp_backup.stat(remote_dir)
+            except FileNotFoundError:
+                # Vytvoríme adresár vrátane parent adresárov
+                dirs_to_create = remote_dir.split('/')
+                current_path = ""
+                for dir_name in dirs_to_create:
+                    if not dir_name:
+                        continue
+                    current_path += f"/{dir_name}"
+                    try:
+                        sftp_backup.stat(current_path)
+                    except FileNotFoundError:
+                        sftp_backup.mkdir(current_path)
+
+            remote_path = f"{remote_dir}/{local_zip.name}"
+            sftp_backup.put(str(local_zip), remote_path)
+            sftp_backup.close()
+            backup_ssh.close()
+
+            logger.info(f"Gitea dump uploadnutý: {remote_path}")
+
+            # Vyčistenie dočasných súborov
+            self._send_progress(95, "Čistím dočasné súbory")
+
+            # Odstránenie ZIP z Gitea servera
+            stdin, stdout, stderr = ssh.exec_command(f"rm -f {zip_path}")
+            stdout.channel.recv_exit_status()
+
+            # Odstránenie lokálneho ZIP
+            local_zip.unlink()
+
+            ssh.close()
+
+            # Generujeme metadata
+            try:
+                end_time = datetime.now()
+                duration = (end_time - start_time).total_seconds()
+
+                source_info = {
+                    "host": gitea.ssh_host,
+                    "gitea_name": gitea.name,
+                    "gitea_user": gitea.gitea_user
+                }
+
+                destination_info = {
+                    "server": self.config.backup_server.host,
+                    "path": remote_dir
+                }
+
+                statistics = {
+                    "backup_file": local_zip.name,
+                    "total_size_bytes": file_size,
+                    "duration_seconds": round(duration, 2),
+                    "start_time": start_time.isoformat(),
+                    "end_time": end_time.isoformat(),
+                    "note": "Kompletný Gitea backup vytvorený pomocou 'gitea dump'"
+                }
+
+                additional_info = {
+                    "gitea": {
+                        "config_path": gitea.config_path,
+                        "gitea_path": gitea.gitea_path,
+                        "backup_method": "gitea dump"
+                    }
+                }
+
+                metadata = self._generate_backup_metadata(
+                    backup_type="gitea",
+                    backup_name=gitea.name,
+                    source_info=source_info,
+                    destination_info=destination_info,
+                    statistics=statistics,
+                    additional_info=additional_info
+                )
+
+                # Uloženie metadát
+                filename_prefix = f"{gitea.name}_{datetime.now().strftime(self.config.settings.timestamp_format)}"
+                self._save_metadata_to_backup_server(metadata, remote_dir, filename_prefix)
+
+            except Exception as meta_error:
+                logger.warning(f"Nepodarilo sa uložiť metadata pre Gitea {gitea.name}: {meta_error}")
+
+            self._send_progress(100, "Gitea záloha dokončená")
+
+            return BackupResult(
+                success=True,
+                backup_type="gitea",
+                name=gitea.name,
+                timestamp=datetime.now(),
+                message=f"Úspešne zálohované do {remote_path}",
+                log=f"Gitea dump: {local_zip.name}, Veľkosť: {file_size} bytes",
+                bytes_transferred=file_size
+            )
+
+        except Exception as e:
+            logger.error(f"Chyba pri zálohovaní Gitea {gitea.name}: {str(e)}")
+            return BackupResult(
+                success=False,
+                backup_type="gitea",
+                name=gitea.name,
+                timestamp=datetime.now(),
+                message=f"Chyba: {str(e)}"
+            )
+
+    def backup_all(self) -> List[BackupResult]:
+        """Zálohuje všetko (súbory, databázy, Gitea)"""
+        results = []
+
+        # Zálohujeme súbory
+        for file_backup in self.config.file_backups:
+            if file_backup.enabled:
+                result = self.backup_files(file_backup)
+                results.append(result)
+
+        # Zálohujeme databázy
+        for database in self.config.databases:
+            if database.enabled:
+                result = self.backup_database(database)
+                results.append(result)
+
+        # Zálohujeme Gitea
+        for gitea in self.config.giteas:
+            if gitea.enabled:
+                result = self.backup_gitea(gitea)
+                results.append(result)
+
+        return results
+
+    def list_file_backups(self, file_backup_name: str) -> dict:
+        """Zoznam dostupných záloh pre daný file backup"""
+        try:
+            ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            remote_base = f"{self.config.backup_server.backup_dir}/files/{file_backup_name}"
+
+            # Zistíme či je to incremental alebo sync
+            stdin, stdout, stderr = ssh.exec_command(f"ls -ld {remote_base}")
+            output = stdout.read().decode().strip()
+
+            if not output:
+                ssh.close()
+                return {'success': False, 'message': 'Backup nenájdený'}
+
+            # Zistíme či je to adresár alebo obsahuje snapshoty
+            stdin, stdout, stderr = ssh.exec_command(f"ls -1 {remote_base} 2>/dev/null | head -1")
+            first_item = stdout.read().decode().strip()
+
+            # Ak je prvá položka timestamp (YYYYMMDD_HHMMSS), je to incremental
+            if first_item and len(first_item) == 15 and '_' in first_item:
+                # Incremental - zoznam snapshotov
+                stdin, stdout, stderr = ssh.exec_command(f"ls -1t {remote_base}")
+                snapshots = stdout.read().decode().strip().split('\n')
+                ssh.close()
+                return {
+                    'success': True,
+                    'mode': 'incremental',
+                    'snapshots': [s for s in snapshots if s],
+                    'message': f'Nájdených {len(snapshots)} snapshotov'
+                }
+            else:
+                # Sync - jediný adresár
+                ssh.close()
+                return {
+                    'success': True,
+                    'mode': 'sync',
+                    'snapshots': ['current'],
+                    'message': 'Sync backup (jediná verzia)'
+                }
+
+        except Exception as e:
+            logger.error(f"Chyba pri zozname backupov: {str(e)}")
+            return {'success': False, 'message': f'Chyba: {str(e)}'}
+
+    def restore_files(self, file_backup: FileBackup, snapshot: str = None, restore_path: str = None) -> BackupResult:
+        """
+        Obnoví súbory z backupu
+
+        Args:
+            file_backup: Konfigurácia file backupu
+            snapshot: Pre incremental - názov snapshotu (timestamp), pre sync - None alebo 'current'
+            restore_path: Kam obnoviť (ak None, obnoví na pôvodné miesto)
+        """
+        logger.info(f"Začínam obnovu súborov: {file_backup.name}")
+        self._send_progress(5, f"Pripravujem obnovu {file_backup.name}")
+
+        try:
+            # Určíme zdrojový adresár na backup serveri
+            if file_backup.backup_mode == "incremental" and snapshot:
+                remote_source = f"{self.config.backup_server.backup_dir}/files/{file_backup.name}/{snapshot}/"
+            else:
+                remote_source = f"{self.config.backup_server.backup_dir}/files/{file_backup.name}/"
+
+            # Určíme cieľový adresár
+            if restore_path:
+                target_path = restore_path
+            else:
+                target_path = file_backup.source_path
+
+            backup_host = f"{self.config.backup_server.username}@{self.config.backup_server.host}"
+
+            # Zistíme či obnovujeme lokálne alebo remote
+            is_remote_target = file_backup.ssh_host is not None
+
+            if is_remote_target:
+                # Obnova na vzdialený server
+                logger.info(f"Obnova na vzdialený server {file_backup.ssh_host}:{target_path}")
+
+                # Pripojíme sa na cieľový server
+                target_ssh = self._create_ssh_client(
+                    file_backup.ssh_host,
+                    file_backup.ssh_port,
+                    file_backup.ssh_username,
+                    file_backup.ssh_password
+                )
+
+                # Vytvoríme cieľový adresár
+                stdin, stdout, stderr = target_ssh.exec_command(f"mkdir -p {target_path}")
+                stdout.channel.recv_exit_status()
+
+                self._send_progress(20, "Spúšťam rsync pre obnovu")
+
+                # rsync príkaz na cieľovom serveri (sťahuje z backup servera)
+                # --no-owner --no-group --no-perms --no-times: nepreberá metadata (predíde Read-only chybám)
+                # -rlv: rekurzívne, symlinky, verbose
+                # --progress: zobrazí priebeh (potrebné pre počítanie súborov)
+                # SSHPASS env var pre heslo
+                remote_rsync_cmd = (
+                    f"SSHPASS='{self.config.backup_server.password}' "
+                    f"/usr/bin/rsync -rlv --no-owner --no-group --no-perms --no-times --progress --stats "
+                    f"-e '/usr/bin/sshpass -e /usr/bin/ssh -p {self.config.backup_server.port} -o StrictHostKeyChecking=no' "
+                    f"'{backup_host}:{remote_source}' "
+                    f"'{target_path}/'"
+                )
+
+                stdin, stdout, stderr = target_ssh.exec_command(remote_rsync_cmd, timeout=3600)
+
+                # Čítame výstup
+                stats_output = ""
+                transferred = 0
+                for line in iter(stdout.readline, ''):
+                    if not line:
+                        break
+                    stats_output += line
+                    if 'to-chk=' in line or 'to-check=' in line:
+                        transferred += 1
+                        if transferred % 100 == 0:
+                            self._send_progress(min(20 + transferred * 0.5, 90), f"Obnovených {transferred} súborov")
+
+                exit_status = stdout.channel.recv_exit_status()
+                target_ssh.close()
+
+                if exit_status != 0:
+                    raise Exception(f"rsync zlyhal: {stderr.read().decode()}")
+
+            else:
+                # Obnova lokálne
+                logger.info(f"Obnova lokálne do {target_path}")
+
+                # Vytvoríme lokálny cieľový adresár
+                Path(target_path).mkdir(parents=True, exist_ok=True)
+
+                # Nastavíme oprávnenia aby rsync mohol zapisovať
+                try:
+                    os.chmod(target_path, 0o777)
+                except Exception as e:
+                    logger.warning(f"Nemohol som nastaviť oprávnenia na {target_path}: {e}")
+
+                self._send_progress(20, "Spúšťam rsync pre obnovu")
+
+                # --no-owner --no-group --no-perms --no-times: nepreberá metadata (predíde Read-only chybám)
+                # -rlv: rekurzívne, symlinky, verbose
+                # --chmod=ugo=rwX: nastaví oprávnenia na čítanie/zápis/execute pre všetkých
+                # SSHPASS env var namiesto -p parametra (lepšie pre oprávnenia)
+                rsync_cmd = (
+                    f"rsync -rlv --no-owner --no-group --no-perms --no-times --chmod=ugo=rwX --progress --stats "
+                    f"-e 'sshpass -e ssh -p {self.config.backup_server.port} -o StrictHostKeyChecking=no' "
+                    f"'{backup_host}:{remote_source}' "
+                    f"'{target_path}/'"
+                )
+
+                # Nastavíme SSHPASS environment variable
+                env = os.environ.copy()
+                env['SSHPASS'] = self.config.backup_server.password
+
+                logger.info(f"Spúšťam rsync príkaz: {rsync_cmd}")
+
+                process = subprocess.Popen(
+                    rsync_cmd,
+                    shell=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=env
+                )
+
+                stats_output = ""
+                transferred = 0
+                for line in iter(process.stdout.readline, ''):
+                    if not line:
+                        break
+                    stats_output += line
+                    if 'to-chk=' in line or 'to-check=' in line:
+                        transferred += 1
+                        if transferred % 100 == 0:
+                            self._send_progress(min(20 + transferred * 0.5, 90), f"Obnovených {transferred} súborov")
+
+                process.wait()
+
+                if process.returncode != 0:
+                    raise Exception(f"rsync zlyhal: {process.stderr.read()}")
+
+            # Parsujeme štatistiky z rsync výstupu pre presný počet súborov
+            files_transferred = 0
+            total_size = 0
+
+            logger.debug(f"Parsovanie rsync štatistík z restore")
+            for line in stats_output.split('\n'):
+                # "Number of regular files transferred: 123"
+                if 'Number of regular files transferred:' in line or 'Number of files transferred:' in line:
+                    try:
+                        files_transferred = int(line.split(':')[1].strip().split()[0])
+                        logger.debug(f"Našiel files_transferred: {files_transferred}")
+                    except Exception as e:
+                        logger.warning(f"Chyba pri parsovaní files_transferred: {e}")
+                # "Total transferred file size: 1,234 bytes"
+                elif 'Total transferred file size:' in line:
+                    try:
+                        size_str = line.split(':')[1].strip().split()[0]
+                        total_size = int(size_str.replace(',', '').replace('.', ''))
+                        logger.debug(f"Našiel total_size: {total_size}")
+                    except Exception as e:
+                        logger.warning(f"Chyba pri parsovaní total_size: {e}")
+
+            # Ak parsovanie zlyhalo, použijeme counter z reálneho času
+            if files_transferred == 0 and transferred > 0:
+                files_transferred = transferred
+
+            self._send_progress(100, "Obnova dokončená")
+            logger.info(f"Obnova {file_backup.name} dokončená: {target_path}, {files_transferred} súborov")
+
+            return BackupResult(
+                success=True,
+                backup_type="files",
+                name=file_backup.name,
+                timestamp=datetime.now(),
+                message=f"Úspešne obnovené do {target_path} ({files_transferred} súborov)",
+                bytes_transferred=total_size if total_size > 0 else None
+            )
+
+        except Exception as e:
+            logger.error(f"Chyba pri obnove súborov {file_backup.name}: {str(e)}")
+            return BackupResult(
+                success=False,
+                backup_type="files",
+                name=file_backup.name,
+                timestamp=datetime.now(),
+                message=f"Chyba: {str(e)}"
+            )
+
+    def list_database_backups(self, database_name: str) -> dict:
+        """Zoznam dostupných database backupov"""
+        try:
+            ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            remote_dir = f"{self.config.backup_server.backup_dir}/database/{database_name}"
+
+            # Zoznam SQL súborov
+            stdin, stdout, stderr = ssh.exec_command(f"ls -1t {remote_dir}/*.sql* 2>/dev/null")
+            files = stdout.read().decode().strip().split('\n')
+            ssh.close()
+
+            backups = [f.split('/')[-1] for f in files if f]
+
+            return {
+                'success': True,
+                'backups': backups,
+                'message': f'Nájdených {len(backups)} databázových backupov'
+            }
+
+        except Exception as e:
+            logger.error(f"Chyba pri zozname database backupov: {str(e)}")
+            return {'success': False, 'message': f'Chyba: {str(e)}'}
+
+    def list_gitea_backups(self, gitea_name: str) -> dict:
+        """Vráti zoznam dostupných Gitea backupov"""
+        try:
+            ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            remote_dir = f"{self.config.backup_server.backup_dir}/gitea/{gitea_name}"
+
+            # Zoznam ZIP súborov
+            stdin, stdout, stderr = ssh.exec_command(f"ls -1t {remote_dir}/gitea-dump-*.zip 2>/dev/null")
+            files = stdout.read().decode().strip().split('\n')
+            ssh.close()
+
+            backups = [f.split('/')[-1] for f in files if f]
+
+            return {
+                'success': True,
+                'backups': backups,
+                'message': f'Nájdených {len(backups)} Gitea backupov'
+            }
+
+        except Exception as e:
+            logger.error(f"Chyba pri zozname Gitea backupov: {str(e)}")
+            return {'success': False, 'message': f'Chyba: {str(e)}'}
+
+    def restore_gitea(self, gitea, backup_file: str) -> BackupResult:
+        """
+        Obnoví Gitea z backupu
+
+        UPOZORNENIE: Toto prepíše existujúcu Gitea inštanciu!
+        """
+        logger.info(f"Začínam obnovu Gitea: {gitea.name} z {backup_file}")
+        self._send_progress(5, f"Pripravujem obnovu Gitea {gitea.name}")
+
+        try:
+            # Stiahnutie ZIP z backup servera
+            self._send_progress(10, "Sťahujem Gitea backup z backup servera")
+
+            backup_ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            remote_path = f"{self.config.backup_server.backup_dir}/gitea/{gitea.name}/{backup_file}"
+            sftp_backup = backup_ssh.open_sftp()
+
+            local_zip = Path("backups/temp") / backup_file
+            local_zip.parent.mkdir(parents=True, exist_ok=True)
+
+            sftp_backup.get(remote_path, str(local_zip))
+            sftp_backup.close()
+            backup_ssh.close()
+
+            logger.info(f"Gitea backup stiahnutý: {local_zip}")
+
+            # Upload na Gitea server
+            self._send_progress(30, "Kopírujem backup na Gitea server")
+
+            gitea_ssh = self._create_ssh_client(
+                gitea.ssh_host,
+                gitea.ssh_port,
+                gitea.ssh_username,
+                gitea.ssh_password
+            )
+
+            # Vytvoríme dočasný adresár
+            stdin, stdout, stderr = gitea_ssh.exec_command(f"mkdir -p {gitea.backup_temp_dir}")
+            stdout.channel.recv_exit_status()
+
+            sftp_gitea = gitea_ssh.open_sftp()
+            remote_zip_path = f"{gitea.backup_temp_dir}/{backup_file}"
+            sftp_gitea.put(str(local_zip), remote_zip_path)
+            sftp_gitea.close()
+
+            logger.info(f"Backup uploadnutý na Gitea server: {remote_zip_path}")
+
+            # Rozbalenie a inštrukcie
+            self._send_progress(50, "Backup pripravený - rozbaľujem ZIP")
+
+            # Rozbalenie ZIP
+            unzip_cmd = f"cd {gitea.backup_temp_dir} && unzip -o {backup_file}"
+            stdin, stdout, stderr = gitea_ssh.exec_command(unzip_cmd)
+            exit_status = stdout.channel.recv_exit_status()
+
+            if exit_status != 0:
+                raise Exception(f"Rozbalenie ZIP zlyhalo: {stderr.read().decode()}")
+
+            # Manuálna obnova - Gitea nemá automatický restore príkaz
+            self._send_progress(70, "UPOZORNENIE: Dokončite obnovu manuálne!")
+
+            restore_instructions = f"""
+GITEA OBNOVA - Manuálne kroky:
+
+1. Zastavte Gitea:
+   sudo systemctl stop gitea
+
+2. Obnovte súbory (na {gitea.ssh_host}):
+   cd {gitea.backup_temp_dir}
+   sudo -u {gitea.gitea_user} unzip -o gitea-repo.zip -d /
+   sudo cp app.ini {gitea.config_path}
+   sudo cp -r data/* /var/lib/gitea/data/ (alebo vaša data cesta)
+
+3. Obnovte databázu:
+   psql -U gitea gitea < {gitea.backup_temp_dir}/gitea-db.sql
+
+4. Nastavte oprávnenia:
+   sudo chown -R {gitea.gitea_user}:{gitea.gitea_user} /var/lib/gitea
+
+5. Spustite Gitea:
+   sudo systemctl start gitea
+
+ZIP rozbalený v: {gitea.backup_temp_dir}
+"""
+
+            logger.warning(restore_instructions)
+
+            # Odstránime lokálny ZIP
+            local_zip.unlink()
+            gitea_ssh.close()
+
+            self._send_progress(100, "Backup pripravený - dokončite manuálne!")
+
+            return BackupResult(
+                success=True,
+                backup_type="gitea",
+                name=gitea.name,
+                timestamp=datetime.now(),
+                message=f"Backup rozbalený na {gitea.ssh_host}:{gitea.backup_temp_dir}. Dokončite obnovu manuálne!",
+                log=restore_instructions
+            )
+
+        except Exception as e:
+            logger.error(f"Chyba pri obnove Gitea: {str(e)}")
+            return BackupResult(
+                success=False,
+                backup_type="gitea",
+                name=gitea.name,
+                timestamp=datetime.now(),
+                message=f"Chyba: {str(e)}"
+            )
+
+    def verify_gitea_paths(self, gitea) -> dict:
+        """
+        Overí existenciu a dostupnosť Gitea ciest na serveri
+
+        PROFESIONÁLNY PRÍSTUP:
+        - Používa SSH kľúče (nie heslá)
+        - Predpokladá správne nastavené oprávnenia (používateľ v skupine git)
+        - Minimálne sudo (len pre gitea dump test)
+
+        Returns:
+            dict: {
+                "success": bool,
+                "paths": {
+                    "gitea_binary": {"exists": bool, "path": str, "message": str},
+                    "config_file": {"exists": bool, "path": str, "message": str},
+                    "backup_dir": {"exists": bool, "path": str, "message": str}
+                },
+                "message": str
+            }
+        """
+        ssh = None
+        try:
+            # SSH pripojenie na Gitea server
+            logger.info(f"Vytváram SSH pripojenie na {gitea.ssh_host}")
+            ssh = self._create_ssh_client(
+                gitea.ssh_host,
+                gitea.ssh_port,
+                gitea.ssh_username,
+                gitea.ssh_password,
+                gitea.ssh_key_path
+            )
+            logger.info(f"SSH pripojenie úspešné")
+
+            results = {
+                "success": True,
+                "paths": {},
+                "message": "Všetky cesty sú v poriadku"
+            }
+
+            # 1. Kontrola Gitea binary + test sudo -u git
+            logger.info(f"Kontrolujem Gitea binary: {gitea.gitea_path}")
+            try:
+                # Test existencie a spustiteľnosti
+                stdin, stdout, stderr = ssh.exec_command(f"test -x {gitea.gitea_path} && echo 'EXISTS' || echo 'MISSING'", timeout=10)
+                stdout.channel.recv_exit_status()
+                test_result = stdout.read().decode().strip()
+
+                if test_result == 'MISSING':
+                    results["paths"]["gitea_binary"] = {
+                        "exists": False,
+                        "path": gitea.gitea_path,
+                        "message": f"Gitea binary neexistuje alebo nie je spustiteľný"
+                    }
+                    results["success"] = False
+                else:
+                    # Test sudo -u git gitea --version (NOPASSWD sudoers)
+                    stdin, stdout, stderr = ssh.exec_command(f"sudo -n -u {gitea.gitea_user} {gitea.gitea_path} --version 2>&1 | head -1", timeout=10)
+                    stdout.channel.recv_exit_status()
+                    version_output = stdout.read().decode().strip()
+                    error_output = stderr.read().decode().strip()
+
+                    if "version" in version_output.lower():
+                        results["paths"]["gitea_binary"] = {
+                            "exists": True,
+                            "path": gitea.gitea_path,
+                            "message": f"✓ {version_output}"
+                        }
+                        logger.info(f"Gitea binary OK: {version_output}")
+                    elif "sudo" in error_output.lower() or "password" in error_output.lower():
+                        results["paths"]["gitea_binary"] = {
+                            "exists": True,
+                            "path": gitea.gitea_path,
+                            "message": f"Gitea existuje, ale NOPASSWD sudoers NIE JE nastavené! Pozrite GITEA_SETUP.md"
+                        }
+                        results["success"] = False
+                    else:
+                        results["paths"]["gitea_binary"] = {
+                            "exists": True,
+                            "path": gitea.gitea_path,
+                            "message": f"Gitea existuje, test verzie zlyhal: {error_output[:100]}"
+                        }
+                        results["success"] = False
+
+                if "No such file" in ls_output or "cannot access" in ls_output:
+                    results["paths"]["gitea_binary"] = {
+                        "exists": False,
+                        "path": gitea.gitea_path,
+                        "message": f"Súbor neexistuje: {ls_output}"
+                    }
+                    results["success"] = False
+                    binary_exists = False
+                elif stderr_output and "sudo" in stderr_output.lower():
+                    results["paths"]["gitea_binary"] = {
+                        "exists": False,
+                        "path": gitea.gitea_path,
+                        "message": f"Nemáte sudo oprávnenia: {stderr_output}"
+                    }
+                    results["success"] = False
+                    binary_exists = False
+                else:
+                    # Súbor existuje, skúsime zistiť verziu
+                    binary_exists = True
+                    try:
+                        version, error_output, ver_status = self._sudo_command(
+                            ssh, f"-u {gitea.gitea_user} {gitea.gitea_path} --version 2>&1 | head -1", gitea, timeout=15
+                        )
+
+                        if version and "version" in version.lower():
+                            results["paths"]["gitea_binary"] = {
+                                "exists": True,
+                                "path": gitea.gitea_path,
+                                "message": f"✓ {version}"
+                            }
+                            logger.info(f"Binary OK: {version}")
+                        elif error_output:
+                            results["paths"]["gitea_binary"] = {
+                                "exists": True,
+                                "path": gitea.gitea_path,
+                                "message": f"Súbor existuje, ale: {error_output[:100]}"
+                            }
+                            results["success"] = False
+                        else:
+                            results["paths"]["gitea_binary"] = {
+                                "exists": True,
+                                "path": gitea.gitea_path,
+                                "message": f"Oprávnenia: {ls_output.split()[0]}"
+                            }
+                    except Exception as ver_e:
+                        logger.error(f"Chyba pri zisťovaní verzie: {ver_e}")
+                        results["paths"]["gitea_binary"] = {
+                            "exists": True,
+                            "path": gitea.gitea_path,
+                            "message": f"Súbor existuje ({ls_output.split()[0]}), ale nepodarilo sa overiť verziu: {str(ver_e)[:50]}"
+                        }
+                        results["success"] = False
+
+            except Exception as e:
+                logger.error(f"Chyba pri kontrole binary: {e}")
+                results["paths"]["gitea_binary"] = {
+                    "exists": False,
+                    "path": gitea.gitea_path,
+                    "message": f"CHYBA: {str(e)}"
+                }
+                results["success"] = False
+                binary_exists = False
+
+            # 2. Kontrola konfiguračného súboru
+            logger.info(f"Kontrolujem config súbor: {gitea.config_path}")
+            try:
+                ls_output, stderr_output, config_status = self._sudo_command(
+                    ssh, f"ls -la {gitea.config_path} 2>&1", gitea, timeout=10
+                )
+                logger.info(f"Config ls output: {ls_output}")
+
+                if "No such file" in ls_output or "cannot access" in ls_output:
+                    results["paths"]["config_file"] = {
+                        "exists": False,
+                        "path": gitea.config_path,
+                        "message": f"Súbor neexistuje: {ls_output}"
+                    }
+                    results["success"] = False
+                elif stderr_output and "sudo" in stderr_output.lower():
+                    results["paths"]["config_file"] = {
+                        "exists": False,
+                        "path": gitea.config_path,
+                        "message": f"Nemáte sudo oprávnenia: {stderr_output}"
+                    }
+                    results["success"] = False
+                else:
+                    # Súbor existuje, zistíme veľkosť
+                    try:
+                        size, error_out, size_status = self._sudo_command(
+                            ssh, f"wc -c < {gitea.config_path} 2>&1", gitea, timeout=10
+                        )
+
+                        if size.isdigit():
+                            results["paths"]["config_file"] = {
+                                "exists": True,
+                                "path": gitea.config_path,
+                                "message": f"✓ {size} bytes, oprávnenia: {ls_output.split()[0]}"
+                            }
+                            logger.info(f"Config OK: {size} bytes")
+                        else:
+                            results["paths"]["config_file"] = {
+                                "exists": True,
+                                "path": gitea.config_path,
+                                "message": f"Súbor existuje ({ls_output.split()[0]}), problém s čítaním: {error_out[:50]}"
+                            }
+                            results["success"] = False
+                    except Exception as size_e:
+                        results["paths"]["config_file"] = {
+                            "exists": True,
+                            "path": gitea.config_path,
+                            "message": f"Súbor existuje, oprávnenia: {ls_output.split()[0]}, chyba: {str(size_e)[:50]}"
+                        }
+                        results["success"] = False
+
+            except Exception as e:
+                logger.error(f"Chyba pri kontrole config: {e}")
+                results["paths"]["config_file"] = {
+                    "exists": False,
+                    "path": gitea.config_path,
+                    "message": f"CHYBA: {str(e)}"
+                }
+                results["success"] = False
+
+            # 3. Kontrola backup adresára
+            logger.info(f"Kontrolujem backup adresár: {gitea.backup_temp_dir}")
+            try:
+                ls_output, stderr_output, dir_status = self._sudo_command(
+                    ssh, f"ls -lad {gitea.backup_temp_dir} 2>&1", gitea, timeout=10
+                )
+                logger.info(f"Backup dir ls output: {ls_output}")
+
+                if "No such file" in ls_output or "cannot access" in ls_output:
+                    # Adresár neexistuje, skúsime ho vytvoriť
+                    logger.info(f"Adresár neexistuje, vytváram ho")
+                    try:
+                        create_output, create_error, exit_status = self._sudo_command(
+                            ssh, f"mkdir -p {gitea.backup_temp_dir} && chown {gitea.gitea_user}:{gitea.gitea_user} {gitea.backup_temp_dir} 2>&1", gitea, timeout=10
+                        )
+
+                        if exit_status == 0:
+                            results["paths"]["backup_dir"] = {
+                                "exists": True,
+                                "path": gitea.backup_temp_dir,
+                                "message": f"✓ Adresár vytvorený, vlastník: {gitea.gitea_user}"
+                            }
+                            logger.info(f"Backup dir created successfully")
+                        else:
+                            results["paths"]["backup_dir"] = {
+                                "exists": False,
+                                "path": gitea.backup_temp_dir,
+                                "message": f"Nepodarilo sa vytvoriť: {create_output or create_error}"
+                            }
+                            results["success"] = False
+                    except Exception as create_e:
+                        results["paths"]["backup_dir"] = {
+                            "exists": False,
+                            "path": gitea.backup_temp_dir,
+                            "message": f"Adresár neexistuje a chyba pri vytváraní: {str(create_e)[:80]}"
+                        }
+                        results["success"] = False
+                elif stderr_output and "sudo" in stderr_output.lower():
+                    results["paths"]["backup_dir"] = {
+                        "exists": False,
+                        "path": gitea.backup_temp_dir,
+                        "message": f"Nemáte sudo oprávnenia: {stderr_output}"
+                    }
+                    results["success"] = False
+                else:
+                    # Adresár existuje, overíme oprávnenia
+                    perms = ls_output.split()[0] if ls_output.split() else "?"
+                    owner = ls_output.split()[2] if len(ls_output.split()) > 2 else "?"
+
+                    # Test či je zapisovateľný pre gitea používateľa
+                    try:
+                        test_output, test_error, test_status = self._sudo_command(
+                            ssh, f"-u {gitea.gitea_user} touch {gitea.backup_temp_dir}/.test_write && rm {gitea.backup_temp_dir}/.test_write 2>&1", gitea, timeout=10
+                        )
+
+                        if test_status == 0:
+                            results["paths"]["backup_dir"] = {
+                                "exists": True,
+                                "path": gitea.backup_temp_dir,
+                                "message": f"✓ OK, oprávnenia: {perms}, vlastník: {owner}"
+                            }
+                            logger.info(f"Backup dir OK: {perms} {owner}")
+                        else:
+                            results["paths"]["backup_dir"] = {
+                                "exists": True,
+                                "path": gitea.backup_temp_dir,
+                                "message": f"Adresár existuje ({perms}, vlastník: {owner}), ale používateľ {gitea.gitea_user} nemôže zapisovať: {test_output[:50]}"
+                            }
+                            results["success"] = False
+                    except Exception as test_e:
+                        results["paths"]["backup_dir"] = {
+                            "exists": True,
+                            "path": gitea.backup_temp_dir,
+                            "message": f"Existuje ({perms}, vlastník: {owner}), problém s testom zápisu: {str(test_e)[:50]}"
+                        }
+                        results["success"] = False
+
+            except Exception as e:
+                logger.error(f"Chyba pri kontrole backup dir: {e}")
+                results["paths"]["backup_dir"] = {
+                    "exists": False,
+                    "path": gitea.backup_temp_dir,
+                    "message": f"CHYBA: {str(e)}"
+                }
+                results["success"] = False
+
+            if ssh:
+                ssh.close()
+
+            # Finálna správa - detailný prehľad problémov
+            if not results["success"]:
+                problems = []
+                for key, info in results["paths"].items():
+                    if not info["exists"]:
+                        problems.append(f"{key}: NEEXISTUJE - {info['message']}")
+                    elif "nie je" in info["message"].lower() or "chyba" in info["message"].lower() or "problém" in info["message"].lower():
+                        problems.append(f"{key}: {info['message']}")
+
+                if problems:
+                    results["message"] = " | ".join(problems)
+                else:
+                    results["message"] = "Neznámy problém s konfiguráciou"
+
+            logger.info(f"Verifikácia ciest dokončená: success={results['success']}, message={results['message']}")
+            return results
+
+        except Exception as e:
+            error_msg = f"Kritická chyba pri overovaní Gitea ciest: {str(e)}"
+            logger.error(error_msg)
+            if ssh:
+                try:
+                    ssh.close()
+                except:
+                    pass
+            return {
+                "success": False,
+                "paths": {
+                    "gitea_binary": {"exists": False, "path": gitea.gitea_path, "message": f"Kontrola zlyhala: {str(e)[:50]}"},
+                    "config_file": {"exists": False, "path": gitea.config_path, "message": "Kontrola nebola vykonaná"},
+                    "backup_dir": {"exists": False, "path": gitea.backup_temp_dir, "message": "Kontrola nebola vykonaná"}
+                },
+                "message": error_msg
+            }
+
+    def restore_database(self, database, backup_file: str) -> BackupResult:
+        """
+        Obnoví databázu z backupu
+
+        Args:
+            database: Konfigurácia databázy
+            backup_file: Názov backup súboru (napr. "dbname_20260117_143000.sql.gz")
+        """
+        logger.info(f"Začínam obnovu databázy: {database.name} z {backup_file}")
+        self._send_progress(5, f"Pripravujem obnovu databázy {database.name}")
+
+        try:
+            # Stiahnem backup z backup servera
+            backup_ssh = self._create_ssh_client(
+                self.config.backup_server.host,
+                self.config.backup_server.port,
+                self.config.backup_server.username,
+                self.config.backup_server.password
+            )
+
+            self._send_progress(10, "Sťahujem backup z backup servera")
+
+            sftp = backup_ssh.open_sftp()
+            remote_path = f"{self.config.backup_server.backup_dir}/database/{database.name}/{backup_file}"
+
+            local_backup_dir = Path("backups/restore")
+            local_backup_dir.mkdir(parents=True, exist_ok=True)
+            local_file = local_backup_dir / backup_file
+
+            sftp.get(remote_path, str(local_file))
+            self._send_progress(30, f"Backup stiahnutý ({local_file.stat().st_size} bytes)")
+
+            sftp.close()
+            backup_ssh.close()
+
+            # Obnovíme databázu
+            is_local = database.ssh_host is None or database.ssh_host in ["localhost", "127.0.0.1"]
+            is_compressed = backup_file.endswith('.gz')
+
+            if is_local:
+                # Lokálna databáza
+                logger.info(f"Obnova lokálnej databázy {database.database_name}")
+
+                self._send_progress(40, "Obnovujem databázu")
+
+                if is_compressed:
+                    restore_cmd = (
+                        f"gunzip < {local_file} | "
+                        f"PGPASSWORD='{database.password}' "
+                        f"psql -h {database.host} "
+                        f"-p {database.port} "
+                        f"-U {database.username} "
+                        f"-d {database.database_name}"
+                    )
+                else:
+                    restore_cmd = (
+                        f"PGPASSWORD='{database.password}' "
+                        f"psql -h {database.host} "
+                        f"-p {database.port} "
+                        f"-U {database.username} "
+                        f"-d {database.database_name} "
+                        f"< {local_file}"
+                    )
+
+                result = subprocess.run(
+                    restore_cmd,
+                    shell=True,
+                    capture_output=True,
+                    text=True
+                )
+
+                if result.returncode != 0:
+                    raise Exception(f"psql restore zlyhal: {result.stderr}")
+
+            else:
+                # Vzdialená databáza - uploadneme súbor a obnovíme tam
+                logger.info(f"Obnova vzdialenej databázy na {database.ssh_host}")
+
+                db_ssh = self._create_ssh_client(
+                    database.ssh_host,
+                    database.ssh_port,
+                    database.ssh_username,
+                    database.ssh_password
+                )
+
+                self._send_progress(40, "Kopírujem backup na DB server")
+
+                # Uploadneme súbor na DB server
+                sftp_db = db_ssh.open_sftp()
+                remote_temp = f"/tmp/{backup_file}"
+                sftp_db.put(str(local_file), remote_temp)
+                sftp_db.close()
+
+                self._send_progress(60, "Obnovujem databázu")
+
+                # Obnovíme databázu
+                if is_compressed:
+                    restore_cmd = (
+                        f"gunzip < {remote_temp} | "
+                        f"PGPASSWORD='{database.password}' "
+                        f"psql -h {database.host} "
+                        f"-p {database.port} "
+                        f"-U {database.username} "
+                        f"-d {database.database_name}"
+                    )
+                else:
+                    restore_cmd = (
+                        f"PGPASSWORD='{database.password}' "
+                        f"psql -h {database.host} "
+                        f"-p {database.port} "
+                        f"-U {database.username} "
+                        f"-d {database.database_name} "
+                        f"< {remote_temp}"
+                    )
+
+                stdin, stdout, stderr = db_ssh.exec_command(restore_cmd)
+                exit_status = stdout.channel.recv_exit_status()
+
+                # Odstránime temp súbor
+                db_ssh.exec_command(f"rm {remote_temp}")
+                db_ssh.close()
+
+                if exit_status != 0:
+                    raise Exception(f"psql restore zlyhal: {stderr.read().decode()}")
+
+            # Odstránime lokálny súbor (presunúť do finally bloku)
+            # local_file.unlink() - presunúť nižšie
+
+            self._send_progress(100, "Obnova databázy dokončená")
+            logger.info(f"Obnova databázy {database.name} dokončená")
+
+            return BackupResult(
+                success=True,
+                backup_type="database",
+                name=database.name,
+                timestamp=datetime.now(),
+                message=f"Úspešne obnovené z {backup_file}"
+            )
+
+        except Exception as e:
+            logger.error(f"Chyba pri obnove databázy {database.name}: {str(e)}")
+            return BackupResult(
+                success=False,
+                backup_type="database",
+                name=database.name,
+                timestamp=datetime.now(),
+                message=f"Chyba: {str(e)}"
+            )
+        finally:
+            # Vždy odstránime lokálny súbor (aj pri chybe)
+            try:
+                if 'local_file' in locals() and local_file.exists():
+                    local_file.unlink()
+                    logger.debug(f"Dočasný restore súbor vymazaný: {local_file}")
+            except Exception as cleanup_error:
+                logger.warning(f"Nepodarilo sa vymazať dočasný restore súbor {local_file}: {cleanup_error}")
